@@ -10,6 +10,12 @@ import java.util.Optional;
  * MinerU 解析结果 Repository
  */
 public interface MinerUParseResultRepository extends JpaRepository<MinerUParseResult, Long> {
+    interface ParseSummary {
+        Long getId();
+        String getParseStatus();
+    }
+
+    Optional<ParseSummary> findFirstByFileMd5OrderByIdDesc(String fileMd5);
 
     /**
      * 根据文件 MD5 查询解析结果

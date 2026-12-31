@@ -1,6 +1,7 @@
 package com.yizhaoqi.smartpai.consumer;
 
 import com.yizhaoqi.smartpai.config.KafkaConfig;
+import com.yizhaoqi.smartpai.doctor.DoctorJournal;
 import com.yizhaoqi.smartpai.config.MinerUProperties;
 import com.yizhaoqi.smartpai.model.DocumentVector;
 import com.yizhaoqi.smartpai.model.FileProcessingTask;
@@ -40,6 +41,8 @@ public class FileProcessingConsumer {
     private final MinerUProperties minerUProperties;
     @Autowired
     private KafkaConfig kafkaConfig;
+    @Autowired(required = false)
+    private DoctorJournal doctorJournal;
 
 
     public FileProcessingConsumer(
@@ -68,17 +71,13 @@ public class FileProcessingConsumer {
     //如果解析成功，更新任务状态为 COMPLETED
     @KafkaListener(topics = "#{kafkaConfig.getFileProcessingTopic()}", groupId = "#{kafkaConfig.getFileProcessingGroupId()}")
     public void processTask(FileProcessingTask task) {
-        log.info("Received task: {}", task);
+        if (doctorJournal != null) doctorJournal.received(task.getTraceId());
+        log.info("Received task: traceId={}, fileMd5={}", task.getTraceId(), task.getFileMd5());
         log.info("文件权限信息: userId={}, orgTag={}, isPublic={}",
                 task.getUserId(), task.getOrgTag(), task.isPublic());
 
-        // 更新解析状态为 PROCESSING  这个状态存在哪个表
-        // 这个状态存在mineru_parse_result表中
-        // 这个表是MinerU解析结果的存储表
-        // 这个表的字段有：fileMd5, parser, status, createdAt, updatedAt
-        //这个表存在哪？
-        // 这个表存在数据库中
-        updateParseStatus(task.getFileMd5(), "PROCESSING", "MINERU");
+        // file_upload 记录本轮实际解析器，成功时沿用该值，降级成功时另行更新。
+        updateParseStatus(task.getFileMd5(), "PROCESSING", minerUProperties.isEnabled() ? "MINERU" : "TIKA");
 
         try {
             // ========== 根据配置选择解析器 ==========
@@ -344,7 +343,7 @@ public class FileProcessingConsumer {
         try (InputStream in = downloadFileFromStorage(filePath);
              OutputStream out = Files.newOutputStream(tempFile)) {
             if (in == null) {
-                throw new IOException("无法下载文件: " + filePath);
+                throw new IOException("无法下载文件: " + fileMd5);
             }
             in.transferTo(out);
         }
@@ -365,7 +364,6 @@ public class FileProcessingConsumer {
     //但是minerU解析器需要临时路径 因此会先调用downloadFileToTemp方法下载文件到临时文件
     //然后再从临时文件读取文件流
     private InputStream downloadFileFromStorage(String filePath) throws ServerException, InsufficientDataException, ErrorResponseException, IOException, NoSuchAlgorithmException, InvalidKeyException, InvalidResponseException, XmlParserException, InternalException {
-        log.info("Downloading file from storage: {}", filePath);
 
         try {
             // 如果是文件系统路径
@@ -377,7 +375,7 @@ public class FileProcessingConsumer {
 
             // 如果是远程 URL
             if (filePath.startsWith("http://") || filePath.startsWith("https://")) {
-                log.info("Detected remote URL: {}", filePath);
+                log.debug("Downloading from remote storage");
                 URL url = new URL(filePath);
                 HttpURLConnection connection = (HttpURLConnection) url.openConnection();
                 connection.setRequestMethod("GET");
@@ -395,7 +393,7 @@ public class FileProcessingConsumer {
                     log.error("Access forbidden - possible expired presigned URL");
                     throw new IOException("Access forbidden - the presigned URL may have expired");
                 } else {
-                    log.error("Failed to download file, HTTP response code: {} for URL: {}", responseCode, filePath);
+                    log.error("Failed to download file, HTTP response code: {}", responseCode);
                     throw new IOException(String.format("Failed to download file, HTTP response code: %d", responseCode));
                 }
             }
@@ -403,7 +401,7 @@ public class FileProcessingConsumer {
             // 如果既不是文件路径也不是 URL
             throw new IllegalArgumentException("Unsupported file path format: " + filePath);
         } catch (Exception e) {
-            log.error("Error downloading file from storage: {}", filePath, e);
+            log.error("Error downloading file from storage: {}", e.getClass().getSimpleName());
             return null; // 或者抛出异常
         }
     }

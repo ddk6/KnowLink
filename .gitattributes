@@ -11,3 +11,7 @@
 "*.md"     eol=lf
 "*.yaml"   eol=lf
 "*.yml"    eol=lf
+*.tsv text eol=lf
+*.csv text eol=lf
+# V1 replay verifies the archived file byte-for-byte, including its final line ending.
+src/test/resources/kbdoctor-challenge.tsv -text whitespace=cr-at-eol

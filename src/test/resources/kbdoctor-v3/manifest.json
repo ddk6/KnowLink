@@ -1,0 +1,343 @@
+{
+  "version": "kbdoctor-v3.0",
+  "preregisteredAtUtc": "2026-12-30 14:09:31 UTC",
+  "frozenAtUtc": "2026-12-30 14:14:49 UTC",
+  "source": "Synthetic business reports frozen before generating read-only tool observations. No real user information.",
+  "encoding": "UTF-8, no BOM, LF with trailing newline; normalize CRLF to LF before validating dataset SHA-256.",
+  "sha256": {
+    "holdout.tsv": "146d282a04d685ce7b516d53530a7683075781dc679e4a200a8c9cdf8f2af363",
+    "holdout-labels.tsv": "03506182cca069861bffc5be24bb41ca7f023786de9b44e1d157b2a8189548c3"
+  },
+  "splits": {
+    "holdout": {
+      "cases": 78,
+      "families": [
+        "G01",
+        "G02",
+        "G03",
+        "G04",
+        "G05",
+        "G06",
+        "G07",
+        "G08",
+        "G09",
+        "G10",
+        "G11",
+        "G12",
+        "G13"
+      ],
+      "casesPerFamily": 6
+    }
+  },
+  "observations": {
+    "toolOrder": [
+      "ACCESS",
+      "TASK",
+      "SOURCE",
+      "CHUNKS",
+      "INDEX",
+      "REPLAY"
+    ],
+    "maxReadingsPerTool": 2,
+    "distinctFullTrajectories": 65,
+    "distinctInputVectors": 78,
+    "sharedFullTrajectoriesWithV2": 0
+  },
+  "preRegistrationSha256": {
+    "holdout-tickets.tsv": "4ed888274252ec706af8b96e0d202a9a763da02657c2bcda3fa9002a079282f6",
+    "holdout-groups.json": "559c2277bd0bac40629733b781948b7b3f5216da72b172f1da41b06118a3f81b",
+    "holdout-rules.txt": "e3430fe7dc86681acc63754583c5798e36712f0d3821656aed44deb71796aab6"
+  },
+  "groupSemantics": {
+    "sameSymptoms": "Same report fields and different underlying cause sets",
+    "sameEvidence": "Identical observations and labels but distinct reported symptoms"
+  },
+  "groups": [
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H028",
+        "H036",
+        "H019"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H014",
+        "H076"
+      ]
+    },
+    {
+      "kind": "sameEvidence",
+      "ids": [
+        "H028",
+        "H038"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H073",
+        "H044",
+        "H005"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H034",
+        "H078"
+      ]
+    },
+    {
+      "kind": "sameEvidence",
+      "ids": [
+        "H044",
+        "H058"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H009",
+        "H027",
+        "H025"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H057",
+        "H045"
+      ]
+    },
+    {
+      "kind": "sameEvidence",
+      "ids": [
+        "H025",
+        "H041"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H040",
+        "H037",
+        "H016"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H069",
+        "H072"
+      ]
+    },
+    {
+      "kind": "sameEvidence",
+      "ids": [
+        "H040",
+        "H060"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H012",
+        "H065",
+        "H070"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H004",
+        "H064"
+      ]
+    },
+    {
+      "kind": "sameEvidence",
+      "ids": [
+        "H065",
+        "H077"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H055",
+        "H063",
+        "H039"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H049",
+        "H023"
+      ]
+    },
+    {
+      "kind": "sameEvidence",
+      "ids": [
+        "H039",
+        "H050"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H013",
+        "H002",
+        "H062"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H021",
+        "H030"
+      ]
+    },
+    {
+      "kind": "sameEvidence",
+      "ids": [
+        "H013",
+        "H061"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H056",
+        "H035",
+        "H022"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H046",
+        "H007"
+      ]
+    },
+    {
+      "kind": "sameEvidence",
+      "ids": [
+        "H035",
+        "H042"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H074",
+        "H075",
+        "H047"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H043",
+        "H052"
+      ]
+    },
+    {
+      "kind": "sameEvidence",
+      "ids": [
+        "H047",
+        "H020"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H033",
+        "H066",
+        "H010"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H017",
+        "H024"
+      ]
+    },
+    {
+      "kind": "sameEvidence",
+      "ids": [
+        "H033",
+        "H008"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H018",
+        "H051",
+        "H059"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H015",
+        "H001"
+      ]
+    },
+    {
+      "kind": "sameEvidence",
+      "ids": [
+        "H051",
+        "H011"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H068",
+        "H003",
+        "H031"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H067",
+        "H029"
+      ]
+    },
+    {
+      "kind": "sameEvidence",
+      "ids": [
+        "H031",
+        "H032"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H026",
+        "H071",
+        "H054"
+      ]
+    },
+    {
+      "kind": "sameSymptoms",
+      "ids": [
+        "H006",
+        "H053"
+      ]
+    },
+    {
+      "kind": "sameEvidence",
+      "ids": [
+        "H026",
+        "H048"
+      ]
+    }
+  ]
+}

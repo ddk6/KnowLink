@@ -6,7 +6,7 @@ spring:
   datasource:
     url: ${SPRING_DATASOURCE_URL:jdbc:mysql://localhost:3306/PaiSmart?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true}
     username: ${SPRING_DATASOURCE_USERNAME:root}
-    password: ${SPRING_DATASOURCE_PASSWORD:PaiSmart2025}
+    password: ${SPRING_DATASOURCE_PASSWORD:}
     driver-class-name: com.mysql.cj.jdbc.Driver
   jpa:
     hibernate:
@@ -19,7 +19,7 @@ spring:
     redis:
       host: ${SPRING_DATA_REDIS_HOST:localhost}
       port: ${SPRING_DATA_REDIS_PORT:6379}
-      password: ${SPRING_DATA_REDIS_PASSWORD:PaiSmart2025}
+      password: ${SPRING_DATA_REDIS_PASSWORD:}
   servlet:
     multipart:
       enabled: true
@@ -62,8 +62,8 @@ spring:
 minio:
   # MinIO 用于存储原始文件，对象 URL 会进入 Kafka 处理链路
   endpoint: ${MINIO_ENDPOINT:http://localhost:19000}
-  accessKey: ${MINIO_ACCESS_KEY:admin}
-  secretKey: ${MINIO_SECRET_KEY:PaiSmart2025}
+  accessKey: ${MINIO_ACCESS_KEY:}
+  secretKey: ${MINIO_SECRET_KEY:}
   bucketName: ${MINIO_BUCKET_NAME:uploads}
   publicUrl: ${MINIO_PUBLIC_URL:http://localhost:19000}
 
@@ -146,7 +146,7 @@ elasticsearch:
   port: ${ELASTICSEARCH_PORT:9200}
   scheme: ${ELASTICSEARCH_SCHEME:http}
   username: ${ELASTICSEARCH_USERNAME:elastic}
-  password: ${ELASTICSEARCH_PASSWORD:PaiSmart2025}
+  password: ${ELASTICSEARCH_PASSWORD:}
   insecure-trust-all-certificates: ${ELASTICSEARCH_INSECURE_TRUST_ALL_CERTIFICATES:true}
   init:
     enabled: ${ELASTICSEARCH_INIT_ENABLE:true}

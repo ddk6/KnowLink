@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.Consumer;
 import com.hankcs.hanlp.seg.common.Term;
 import com.hankcs.hanlp.tokenizer.StandardTokenizer;
 
@@ -71,6 +72,12 @@ public class ParseService {
      */
     public void parseAndSave(String fileMd5, InputStream fileStream,
             String userId, String orgTag, boolean isPublic) throws IOException, TikaException {
+        parseTo(fileMd5, fileStream, userId, orgTag, isPublic, documentVectorRepository::save);
+    }
+
+    /** 支持修复前暂存切片。原上传路径仍按流逐块写入。 */
+    public void parseTo(String fileMd5, InputStream fileStream, String userId, String orgTag,
+                        boolean isPublic, Consumer<DocumentVector> sink) throws IOException, TikaException {
         logger.info("开始流式解析文件，fileMd5: {}, userId: {}, orgTag: {}, isPublic: {}",
                 fileMd5, userId, orgTag, isPublic);
         
@@ -78,13 +85,13 @@ public class ParseService {
 
         try (BufferedInputStream bufferedStream = new BufferedInputStream(fileStream, bufferSize)) {
             if (isPdfDocument(bufferedStream)) {
-                parsePdfAndSave(fileMd5, bufferedStream, userId, orgTag, isPublic);
+                parsePdfAndSave(fileMd5, bufferedStream, userId, orgTag, isPublic, sink);
                 logger.info("PDF 文件页级解析和入库完成，fileMd5: {}", fileMd5);
                 return;
             }
 
             // 创建一个流式处理器，它会在内部处理父块的切分和子块的保存
-            StreamingContentHandler handler = new StreamingContentHandler(fileMd5, userId, orgTag, isPublic);
+            StreamingContentHandler handler = new StreamingContentHandler(fileMd5, userId, orgTag, isPublic, sink);
             Metadata metadata = new Metadata();
             ParseContext context = new ParseContext();
             AutoDetectParser parser = new AutoDetectParser();
@@ -168,8 +175,11 @@ public class ParseService {
         private final boolean isPublic;
         private int savedChunkCount = 0;
 
-        public StreamingContentHandler(String fileMd5, String userId, String orgTag, boolean isPublic) {
+        private final Consumer<DocumentVector> sink;
+
+        public StreamingContentHandler(String fileMd5, String userId, String orgTag, boolean isPublic, Consumer<DocumentVector> sink) {
             super(-1); // 禁用Tika的内部写入限制，我们自己管理缓冲区
+            this.sink = sink;
             this.fileMd5 = fileMd5;
             this.userId = userId;
             this.orgTag = orgTag;
@@ -201,7 +211,7 @@ public class ParseService {
 
             // 2. 将子切片批量保存到数据库
             this.savedChunkCount = ParseService.this.saveChildChunks(
-                    fileMd5, childChunks, userId, orgTag, isPublic, this.savedChunkCount, null
+                    fileMd5, childChunks, userId, orgTag, isPublic, this.savedChunkCount, null, sink
             );
 
             // 3. 清空缓冲区，为下一个父块做准备
@@ -257,7 +267,7 @@ public class ParseService {
      * @return 保存后总的分片数量
      */
     private int saveChildChunks(String fileMd5, List<String> chunks,
-            String userId, String orgTag, boolean isPublic, int startingChunkId, Integer pageNumber) {
+            String userId, String orgTag, boolean isPublic, int startingChunkId, Integer pageNumber, Consumer<DocumentVector> sink) {
         int currentChunkId = startingChunkId;
         for (String chunk : chunks) {
             currentChunkId++;
@@ -270,13 +280,13 @@ public class ParseService {
             vector.setUserId(userId);
             vector.setOrgTag(orgTag);
             vector.setPublic(isPublic);
-            documentVectorRepository.save(vector);
+            sink.accept(vector);
         }
-        logger.info("成功保存 {} 个子切片到数据库", chunks.size());
+        logger.debug("已输出 {} 个子切片", chunks.size());
         return currentChunkId;
     }
 
-    private void parsePdfAndSave(String fileMd5, InputStream fileStream, String userId, String orgTag, boolean isPublic) throws IOException {
+    private void parsePdfAndSave(String fileMd5, InputStream fileStream, String userId, String orgTag, boolean isPublic, Consumer<DocumentVector> sink) throws IOException {
         try (PDDocument document = PDDocument.load(fileStream)) {
             int savedChunkCount = 0;
 
@@ -288,7 +298,7 @@ public class ParseService {
                 }
 
                 List<String> childChunks = splitTextIntoChunksWithSemantics(pageText, chunkSize);
-                savedChunkCount = saveChildChunks(fileMd5, childChunks, userId, orgTag, isPublic, savedChunkCount, pageNumber);
+                savedChunkCount = saveChildChunks(fileMd5, childChunks, userId, orgTag, isPublic, savedChunkCount, pageNumber, sink);
             }
         }
     }

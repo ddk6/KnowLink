@@ -78,3 +78,17 @@ frontend/AutoClaw.pem
 *.pem
 src/main/resources/cert
 /.runtime
+
+# Local credentials, tool state and generated test artifacts
+/.env
+/.env.*
+!/.env.example
+*.dpapi
+*.p12
+*.pfx
+*.jks
+*.key
+/.claude/settings*.json
+/frontend/test-results/
+__pycache__/
+*.pyc

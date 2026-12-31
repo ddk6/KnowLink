@@ -1,6 +1,7 @@
 package com.yizhaoqi.smartpai.controller;
 
 import com.yizhaoqi.smartpai.config.KafkaConfig;
+import com.yizhaoqi.smartpai.doctor.DoctorJournal;
 import com.yizhaoqi.smartpai.exception.CustomException;
 import com.yizhaoqi.smartpai.model.FileProcessingTask;
 import com.yizhaoqi.smartpai.model.FileUpload;
@@ -39,6 +40,9 @@ public class UploadController {
 
     @Autowired
     private KafkaConfig kafkaConfig;
+
+    @Autowired(required = false)
+    private DoctorJournal doctorJournal;
 
     @Autowired
     private UserService userService;
@@ -420,15 +424,21 @@ public class UploadController {
             
             LogUtils.logBusiness("MERGE_FILE", userId, "发送文件处理任务到Kafka(事务): topic=%s, fileMd5=%s, fileName=%s", 
                     kafkaConfig.getFileProcessingTopic(), request.fileMd5(), request.fileName());
+            if (doctorJournal != null) {
+                task.setTraceId(doctorJournal.created(fileUpload.getId()));
+                LogUtils.logBusiness("MERGE_FILE", userId, "Kafka traceId=%s, fileId=%s", task.getTraceId(), fileUpload.getId());
+            }
             kafkaTemplate.executeInTransaction(kt -> {
                 kt.send(kafkaConfig.getFileProcessingTopic(), task);
                 return true;
             });
+            if (doctorJournal != null) doctorJournal.sent(task.getTraceId());
             LogUtils.logBusiness("MERGE_FILE", userId, "文件处理任务已发送: fileMd5=%s, fileName=%s, fileType=%s", request.fileMd5(), request.fileName(), fileType);
 
             // 构建数据对象
             Map<String, Object> data = new HashMap<>();
             data.put("object_url", objectUrl);
+            if (task.getTraceId() != null) data.put("traceId", task.getTraceId());
             if (embeddingEstimate != null) {
                 data.put("estimatedEmbeddingTokens", embeddingEstimate.estimatedTokens());
                 data.put("estimatedChunkCount", embeddingEstimate.estimatedChunkCount());

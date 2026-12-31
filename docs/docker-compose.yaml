@@ -8,7 +8,8 @@ services:
     ports:
       - "3306:3306"
     environment:
-      MYSQL_ROOT_PASSWORD: PaiSmart2025
+      MYSQL_ROOT_PASSWORD: "${SPRING_DATASOURCE_PASSWORD:?Set SPRING_DATASOURCE_PASSWORD}"
+      MYSQL_DATABASE: PaiSmart
     volumes:
       - mysql-data:/var/lib/mysql
       - /data/docker/mysql/conf:/etc/mysql/conf.d
@@ -30,12 +31,14 @@ services:
       - minio-data:/data
       - /data/docker/minio/config:/root/.minio
     environment:
-      MINIO_ROOT_USER: admin
-      MINIO_ROOT_PASSWORD: PaiSmart2025
+      MINIO_ROOT_USER: "${MINIO_ACCESS_KEY:?Set MINIO_ACCESS_KEY}"
+      MINIO_ROOT_PASSWORD: "${MINIO_SECRET_KEY:?Set MINIO_SECRET_KEY}"
     command: server /data --console-address ":19001" -address ":19000"
 
   redis:
     image: redis
+    environment:
+      REDISCLI_AUTH: "${SPRING_DATA_REDIS_PASSWORD:?Set SPRING_DATA_REDIS_PASSWORD}"
     container_name: redis
     restart: always
     ports:
@@ -49,7 +52,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
-    command: redis-server --bind 0.0.0.0 --port 6379 --requirepass PaiSmart2025 --appendonly yes
+    command: ["redis-server", "--bind", "0.0.0.0", "--port", "6379", "--requirepass", "${SPRING_DATA_REDIS_PASSWORD:?Set SPRING_DATA_REDIS_PASSWORD}", "--appendonly", "yes"]
 
   kafka:
     image: bitnamilegacy/kafka:latest
@@ -121,7 +124,7 @@ services:
     volumes:
       - es-data:/usr/share/elasticsearch/data
     environment:
-      - ELASTIC_PASSWORD=PaiSmart2025
+      - "ELASTIC_PASSWORD=${ELASTICSEARCH_PASSWORD:?Set ELASTICSEARCH_PASSWORD}"
       - node.name=pai-smart-es01
       - discovery.type=single-node
       - xpack.license.self_generated.type=basic

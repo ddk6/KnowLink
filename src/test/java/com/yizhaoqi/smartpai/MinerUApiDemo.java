@@ -3,6 +3,7 @@ package com.yizhaoqi.smartpai;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yizhaoqi.smartpai.service.MinerUService;
+import com.yizhaoqi.smartpai.service.MinerUService.BatchApplyResult;
 import org.yaml.snakeyaml.Yaml;
 
 import java.io.FileInputStream;

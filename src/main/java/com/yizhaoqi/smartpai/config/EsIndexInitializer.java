@@ -48,6 +48,9 @@ public class EsIndexInitializer implements CommandLineRunner {
     @Value("${elasticsearch.username:elastic}")
     private String username;
 
+    @Value("${kbdoctor.enabled:false}")
+    private boolean doctorEnabled;
+
     @Override
     public void run(String... args) throws Exception {
         try {
@@ -99,13 +102,14 @@ public class EsIndexInitializer implements CommandLineRunner {
         try (var inputStream = mappingResource.getInputStream()) {
             mappingJson = new String(inputStream.readAllBytes(), StandardCharsets.UTF_8);
         }
-        // 创建索引并应用映射
-        CreateIndexRequest createIndexRequest = CreateIndexRequest.of(c -> c
-                .index("knowledge_base") // 索引名称
-                .withJson(new StringReader(mappingJson)) // 使用 JSON 文件定义映射
-        );
-        esClient.indices().create(createIndexRequest);
-        logger.info("索引 'knowledge_base' 已创建");
+        // 仅首次建库时选择别名模式。已有物理索引不做隐式迁移或删除。
+        String physical = doctorEnabled ? "knowledge_base-v1" : "knowledge_base";
+        var request = new CreateIndexRequest.Builder().index(physical).withJson(new StringReader(mappingJson));
+        if (doctorEnabled) {
+            request.aliases("knowledge_base", a -> a.isWriteIndex(true));
+        }
+        esClient.indices().create(request.build());
+        logger.info("索引 '{}' 已创建", physical);
     }
 
     private String buildDiagnosticMessage(Exception exception) {

@@ -1,3 +1,7 @@
+model-provider:
+  security:
+    secret-key: MDEyMzQ1Njc4OWFiY2RlZg== # local test fixture, 16 bytes
+
 spring:
   datasource:
     url: jdbc:h2:mem:paismart;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_UPPER=false

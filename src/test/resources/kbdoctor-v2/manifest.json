@@ -1,0 +1,66 @@
+{
+  "version": "kbdoctor-v2.0",
+  "preregisteredAtUtc": "2026-12-30 11:56:37 UTC",
+  "frozenAtUtc": "2026-12-30 12:03:24 UTC",
+  "source": "Synthetic tool observations with preassigned family split. No user data.",
+  "encoding": "UTF-8, no BOM. Normalize CRLF to LF; include the final LF before SHA-256.",
+  "splits": {
+    "dev": {
+      "cases": 48,
+      "families": [
+        "D01",
+        "D02",
+        "D03",
+        "D04",
+        "D05",
+        "D06",
+        "D07",
+        "D08"
+      ],
+      "casesPerFamily": 6
+    },
+    "test": {
+      "cases": 48,
+      "families": [
+        "T01",
+        "T02",
+        "T03",
+        "T04",
+        "T05",
+        "T06",
+        "T07",
+        "T08"
+      ],
+      "casesPerFamily": 6
+    }
+  },
+  "observations": {
+    "toolOrder": [
+      "ACCESS",
+      "TASK",
+      "SOURCE",
+      "CHUNKS",
+      "INDEX",
+      "REPLAY"
+    ],
+    "maxReadingsPerTool": 2,
+    "distinctFullTrajectories": 96,
+    "distinctInitialSnapshots": 73,
+    "sharedInitialOrFinalSnapshotsAcrossSplits": 0,
+    "uniquePreviousSnapshots": 79,
+    "initialSnapshotsMatchingPrevious": 0,
+    "finalSnapshotsMatchingPrevious": 1
+  },
+  "familyRegistration": "docs/kbdoctor-v2-data.md, entire first fenced text block without delimiters",
+  "sha256": {
+    "dev-labels.tsv": "d8161d9cac4c699ecd53623093a7385b9f6979838a2c61f55af20240da09e7dc",
+    "dev.tsv": "b79309957dc01aff62f808c326c7f93c27c23ff58e51c04d51b2f7e58b8c7c3c",
+    "test-labels.tsv": "d095483b8b58cc804b7880f405efc93a21fbbe98eaf3dbcfa6ec16a8d941c737",
+    "test.tsv": "5986cfec1eba1f852eff77c96db50367d4dac9bd6388aebf5bc8c7a71bed0792"
+  },
+  "v1Sha256": {
+    "kbdoctor-cases.tsv": "04b5d777ea87ace4d2ac1937222a45066faaa199c0615672e637f444ef14b84b",
+    "kbdoctor-challenge.tsv": "7b5b9b4eea7b7099f1f35ddb6f02226bab6e39130b4226445bda9411b635e95f"
+  },
+  "familySha256": "fb01139e326a2dbddccda0ee84fd12d1bac46df8ecb95af0d4dfaddab11599eb"
+}

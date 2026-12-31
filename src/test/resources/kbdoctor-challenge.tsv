@@ -1,0 +1,17 @@
+id	scenario	org	dbTags	effectiveCache	directCache	task	source	target	mysql	index	es	replay	control	expectedCause	expectedAction
+P19	失败任务只剩对象，物理索引重放缺业务对照	DEFAULT	-	-	-	FAILED	OK	审批流水	-	CONCRETE	-	MISS	N	PARSE_GAP	NONE
+P20	切片数为零且重试耗尽，存在独立基准文档	DEFAULT	-	-	-	FAILED	OK	项目备案	-	ALIAS	-	MISS	Y	PARSE_GAP	REPARSE
+P21	附录整页遗漏，其他四段已同步	DEFAULT	-	-	-	DONE	OK	附录丙	甲|乙|丁|戊	ALIAS	=	MISS	Y	PARSE_GAP	NONE
+I16	四个块中末两段发生位置交换且未命中	DEFAULT	-	-	-	DONE	OK	办理窗口	甲|乙|丙|办理窗口	ALIAS	甲|乙|办理窗口|丙	MISS	Y	INDEX_DRIFT	REINDEX
+I17	明细完整但搜索多出重复行且无正常对照	DEFAULT	-	-	-	DONE	OK	奖学金	奖学金|评分	ALIAS	奖学金|评分|评分	MISS	N	INDEX_DRIFT	NONE
+I18	别名缺首部四个块而尾部尚可检索	DEFAULT	-	-	-	DONE	OK	附件清单	附件清单|甲|乙|丙|经办人	ALIAS	经办人	MISS	Y	INDEX_DRIFT	REINDEX
+C15	标签上移后上海缓存仍按旧部门读取	CN	HZ	HR	HR	DONE	OK	招标公告	招标公告|甲|乙	CONCRETE	=	MISS	N	CACHE_STALE	NONE
+X16	权限缓存丢失且同名历史文档靠前	JS	NJ	HR	HR	DONE	OK	城市预算	城市预算|南京	ALIAS	=	OLD	Y	COMBINED	NONE
+X12	上游超时且权限仍指向原部门	ZJ	HZ	NJ	NJ	DELAY	OK	工时	-	ALIAS	-	MISS	Y	COMBINED	NONE
+X13	原件丢失且两侧持久化内容明显冲突	DEFAULT	-	-	-	DONE	MISSING	参保	参保|杭州|南京	ALIAS	旧参保	MISS	Y	COMBINED	NONE
+X14	已确认缓存过期同时存在解析重试耗尽	HZ	HZ	NJ	NJ	FAILED	OK	品控	-	ALIAS	-	MISS	Y	COMBINED	NONE
+X15	搜索内容漂移伴随同名旧版抢占排名	DEFAULT	-	-	-	DONE	OK	名单	名单|甲|乙|丙	ALIAS	甲|乙	OLD	Y	COMBINED	NONE
+N15	空标签访客仅查看公开制度且回放正常	DEFAULT	-	-	-	DONE	OK	会议室	会议室|登记|归还|附表	ALIAS	=	HIT	Y	NOT_REPRODUCED	NONE
+N16	归档文件的有权读者请求未覆盖的自然语言问法	JS	NJ	NJ,JS,CN	NJ	DONE	OK	年检	年检|简表|备注	CONCRETE	=	MISS	N	INCONCLUSIVE	NONE
+N17	消费已完成但有重复投递回执，缺独立对照	DEFAULT	-	-	-	DUPLICATE	OK	工牌	工牌|编号|补领	ALIAS	=	HIT	N	DUPLICATE_DELIVERY	NONE
+N18	仍在等待分区消费，已有合并对象	DEFAULT	-	-	-	PENDING	OK	年报	-	ALIAS	-	MISS	Y	IN_PROGRESS	NONE

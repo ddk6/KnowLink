@@ -743,7 +743,7 @@ public class UploadService {
                 // 生成预签名 URL（有效期为 1 小时）
                 logger.info("开始生成预签名URL => fileMd5: {}, fileName: {}, path: {}", fileMd5, fileName, mergedPath);
                 String presignedUrl = generateMergedObjectUrl(fileMd5);
-                logger.info("预签名URL已生成 => fileMd5: {}, fileName: {}, fileType: {}, URL: {}", fileMd5, fileName, fileType, presignedUrl);
+                logger.info("预签名URL已生成 => fileMd5: {}", fileMd5);
                 
                 return presignedUrl;
             } catch (Exception e) {

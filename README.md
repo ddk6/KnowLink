@@ -1,391 +1,142 @@
-# KnowLink  — 项目概述与分析
+# KBDoctor · 知识库故障诊断与恢复
 
-> 本文档对 KnowLink 项目架构进行系统性梳理，涵盖设计决策、技术选型、关键流程及待优化点。
+基于 KnowLink 的企业知识库系统。用户反馈「文件上传成功，同事却搜不到新版条款」时，管理员可以从用户权限、消息消费、原件、解析切片、索引和查询回放六个环节排查。每条诊断保留证据和工具顺序，只有通过安全校验的单文件重解析或索引重建才能进入审批。
 
----
+[离线实验](#离线实验) · [应用启动](#应用启动) · [诊断 API](docs/kbdoctor-field.md) · [回滚手册](docs/kbdoctor.md) · [实验数据](docs/kbdoctor-results.md)
 
-## 一、项目定位
+## 从一次搜索失败开始
 
-KnowLink 是一款面向企业的 AI 知识库管理系统，基于 RAG（Retrieval-Augmented Generation）技术栈构建，提供**智能文档处理**与**语义检索**能力。其核心价值在于：将非结构化文档转化为可检索的知识资产，配合大语言模型实现精准问答。
+一份差旅制度刚更新，搜索仍显示旧额度。数据库和 Elasticsearch 都有 14 个切片。仅比较数量会错过等量替换。KBDoctor 按切片序号比较正文指纹，确认目标条款是否写入，再用当前读者的权限回放异常查询和另一份文档的正常查询。
 
-目标用户场景：
-- 企业内部知识库（制度、文档、FAQ）
-- 产品技术支持文档检索
-- 私有化部署的多租户场景
+- 两边内容不一致且满足修复条件时，系统可以提出按数据库切片重建指定文件索引的建议。
+- 如果更早的同名文件排在前面，先确认制度的生效范围。上传时间无法单独决定版本有效性。
+- 如果用户已经失去权限、证据互相冲突或没有独立对照，系统禁止写入。管理员可按 `traceId` 复查。
 
----
+## 系统架构
 
-## 二、系统架构总览
-
-```
-客户端 (Vue3 Browser)
-    │
-    │ HTTP REST / WebSocket
-    ▼
-┌─────────────────────────────────────────────┐
-│           Spring Boot Backend               │
-│  ┌────────────┐  ┌──────────────────────┐  │
-│  │ REST API   │  │  WebSocket Handler   │  │
-│  │ Controller │  │  (ChatHandler)        │  │
-│  └─────┬──────┘  └──────────┬───────────┘  │
-│        │                     │              │
-│  ┌─────▼─────────────────────▼───────────┐  │
-│  │           Service Layer               │  │
-│  │  ChatService / DocumentService         │  │
-│  │  HybridSearchService / QueryRewrite    │  │
-│  └─────┬─────────────────────┬───────────┘  │
-│        │                     │              │
-│  ┌─────▼─────────┐  ┌────────▼────────────┐  │
-│  │ MinIO Client  │  │ Kafka Producer       │  │
-│  └───────────────┘  └────────┬────────────┘  │
-└──────────────────────────────┼──────────────┘
-                               │ Kafka Topic
-                               ▼
-┌──────────────────────────────────────────────┐
-│         Kafka Consumer (Async)               │
-│  FileProcessingConsumer                       │
-│        │                                      │
-│        ├──► MinerU API (Markdown解析)          │
-│        │        │                             │
-│        │   Apache Tika (降级fallback)          │
-│        │        │                             │
-│        ├──► VectorizationService (Embedding)  │
-│        │        │                             │
-│        └──► ElasticsearchService (Index)     │
-└──────────────────────────────────────────────┘
-
-┌──────────┐  ┌──────────┐  ┌────────────┐  ┌─────────┐
-│  MySQL   │  │  Redis   │  │Elasticsearch│  │  MinIO  │
-│ (元数据)  │  │(会话/缓存)│  │(向量+全文)   │  │(文件存储)│
-└──────────┘  └──────────┘  └────────────┘  └─────────┘
+```mermaid
+flowchart LR
+    UI["KnowLink 前端"] --> API["Spring Boot API"]
+    API -->|分片上传与合并| OBJ["MinIO"]
+    API -->|文件记录| SQL["MySQL"]
+    API -->|异步任务| MQ["Kafka"]
+    MQ --> PARSE["Tika / PDFBox / MinerU"]
+    OBJ --> PARSE
+    PARSE -->|正文切片| SQL
+    PARSE --> EMB["Embedding"]
+    EMB --> ES["Elasticsearch"]
+    API --> SEARCH["混合检索与重排"]
+    SEARCH --> ES
+    SEARCH --> CACHE["Redis 权限缓存"]
+    API -->|管理员请求| DOC["KBDoctor 诊断"]
+    DOC --> TOOLS["Spring AI 只读工具"]
+    TOOLS --> SQL
+    TOOLS --> CACHE
+    TOOLS --> OBJ
+    TOOLS --> ES
+    DOC -->|诊断与审批审计| SQL
 ```
 
----
+后台在 MySQL 保存上传任务的发送和接收记录，诊断工具据此判断投递进度。故障回放使用受权限约束的 ES 短语搜索。完整问答链路和原项目设计见 [KnowLink 架构说明](docs/knowlink-architecture.md)。
 
-## 三、技术栈与选型理由
+## 诊断与恢复
 
-| 层级 | 技术选型 | 替代方案 | 选型理由 |
-|------|---------|---------|---------|
-| **运行时** | Java 17 + Spring Boot 3.4 | Python (FastAPI) | 企业级成熟度、AIGC 生态丰富 |
-| **前端** | Vue3 + TypeScript + Naive UI | React | 学习成本低、协作团队熟悉 |
-| **全文检索** | Elasticsearch 8.10 | Meilisearch / Qdrant | 向量+全文混合搜索成熟方案 |
-| **向量引擎** | ES KNN | Qdrant / Milvus / Pinecone | 复用 ES，统一架构 |
-| **消息队列** | Apache Kafka 3.2 | RabbitMQ / ActiveMQ | 高吞吐、分区有序、消费者组 |
-| **文档解析** | MinerU API | LangChain Loader | Markdown 输出质量高、结构保留好 |
-| **AI 模型** | DeepSeek Chat | OpenAI GPT / 阿里通义 | 性价比高、国内合规 |
-| **向量化** | DashScope Embedding | OpenAI Embedding | 国内可用、中文优化 |
-| **文件存储** | MinIO (S3 兼容) | 阿里云 OSS | 私有化部署友好 |
-| **缓存** | Redis 7.0 | — | WebSocket 会话存储天然适合 |
-
----
-
-## 四、核心流程深度分析
-
-### 4.1 文档上传与异步处理
-
-```
-┌─────────────┐    ┌──────────┐    ┌────────────┐
-│  5MB 分片   │───►│  MinIO   │───►│   Kafka    │
-│  上传 API   │    │  合并    │    │  异步触发  │
-└─────────────┘    └──────────┘    └─────┬──────┘
-                                         │
-                         ┌───────────────┴───────────────┐
-                         ▼                               ▼
-                  ┌──────────────┐              ┌───────────────┐
-                  │   MinerU     │              │ Apache Tika  │
-                  │  (主路径)     │              │  (降级路径)   │
-                  └──────┬───────┘              └───────┬───────┘
-                         │                              │
-                         ▼                              ▼
-                  ┌──────────────────────────────────┐
-                  │         ParseService              │
-                  │    MinerU JSON → Markdown        │
-                  │    Tika Output → 纯文本           │
-                  └──────────────┬───────────────────┘
-                                 │
-                                 ▼
-                  ┌──────────────────────────────────┐
-                  │       VectorizationService        │
-                  │    DashScope Embedding           │
-                  │    text-embedding-v4             │
-                  └──────────────┬───────────────────┘
-                                 │
-                                 ▼
-                  ┌──────────────────────────────────┐
-                  │      ElasticsearchService         │
-                  │       knowledge_base index        │
-                  └──────────────────────────────────┘
+```mermaid
+flowchart TD
+    A["管理员提交工单"] --> B{"权限与归属可确认？"}
+    B -->|否| X["停止并保留证据"]
+    B -->|是| C["检查已知故障、可用工具和剩余预算"]
+    C -->|需要更多证据| D["调用只读工具或有限复核"]
+    D --> C
+    C -->|无法确认| X
+    C -->|提交结论| E["校验每个根因与证据"]
+    E --> F{"六项检查完整且允许写入？"}
+    F -->|否| X
+    F -->|是| G{"管理员批准？"}
+    G -->|拒绝| X
+    G -->|批准| H["重查版本与权限，准备候选索引"]
+    H --> I["切换别名并回放目标与对照"]
+    I -->|通过| J["发布并记录 VERIFIED"]
+    I -->|失败| K["检查是否有新写入，安全时回切，否则转人工"]
 ```
 
-**关键技术点**：
+| 策略 | 工具选择方式 |
+|---|---|
+| `FIXED` | 按固定顺序取证，预算耗尽时按已获得的证据判断 |
+| `BRANCH` | 按任务状态和报障现象选择预设路径 |
+| `ADAPTIVE` | 每一步结合已知状态与剩余预算选择下一项，本地运行 |
+| `MODEL` | 可选的 DeepSeek 策略，返回工具请求、带证据的结论或放弃诊断 |
 
-- **分片上传**：前端按 5MB 分片，后端通过 MD5 标识文件，合并时用 MinIO multipart API
-- **Redis Bitmap**：追踪每个分片的完成状态，避免重复上传
-- **MySQL chunk_info**：持久化分片元数据，重启后可恢复上传状态
-- **Kafka 幂等性**：通过文件状态机（Merging → Parsing → Vectorizing → Done）+ 乐观锁 + DB 唯一约束三重保障
-- **补偿任务**：定时扫描 `parse_status = MERGING` 的记录，处理 Kafka 投递失败或 Consumer 崩溃
+诊断可以提前结束。写入需完整快照、单一且可处理的故障、独立正常对照和管理员批准。模型没有写工具。**重建期间会短暂阻塞整个索引写入**，请安排维护窗口。已有同名物理索引仅支持诊断。详见 [别名切换、拒绝条件与人工恢复](docs/kbdoctor.md)。
 
-### 4.2 对话搜索流程
+## 离线实验
 
-```
-用户 Query
-    │
-    ▼
-QueryRewriteService
-    ├── 全角转半角（ASCII normalization）
-    ├── WWW 过滤（移除无意义字符）
-    └── 同义词扩展（synonym.txt 词典）
-    │
-    ▼
-┌─────────────────────────────────────┐
-│        HybridSearchService          │
-│                                     │
-│  ┌──────────┐     ┌─────────────┐  │
-│  │ ES KNN   │     │ ES BM25     │  │
-│  │ 向量召回  │     │ 关键词召回  │  │
-│  │ top=100  │     │ top=100     │  │
-│  └────┬─────┘     └──────┬──────┘  │
-│       │                   │          │
-│       └───────┬───────────┘          │
-│               ▼                     │
-│         RRF 融合                    │
-│    score = 1/(k+rank)               │
-│               │                     │
-│               ▼                     │
-│      Cross-Encoder Rerank           │
-│      qwen3-rerank (top=20)          │
-│               │                     │
-│               ▼                     │
-│          Top-5 返回                  │
-└─────────────────────────────────────┘
-    │
-    ▼
-DeepSeek API (Stream响应)
-    │
-    ▼
-WebSocket → 前端流式展示
+后端使用 Java 17、Spring Boot 3.4.2 和 Maven。以下命令可在仓库根目录直接运行，使用 JDK 21 和 Maven 3.9 验证。首次下载依赖需要联网。测试使用独立配置，无需业务数据库密码或模型密钥。
+
+```sh
+mvn -B "-Dtest=DoctorAgentTest,DoctorV2Test,DoctorFlowTest" test
+mvn -B "-Dtest=DoctorFieldIT" "-Dkbdoctor.field=holdout" test
+mvn -B package
 ```
 
-**关键技术点**：
+第二条命令会在 `target/kbdoctor-field/` 保存预测。用 Python 3.10+ [独立评分](docs/kbdoctor-results.md)。另可通过 [Docker 实验](docs/kbdoctor-repair-lab.md) 验证真实存储、消息消费和回滚。常规构建默认不运行这些集成测试。
 
-- **RRF (Reciprocal Rank Fusion)**：K=60 平滑因子，使两种召回方式互补，不偏向任一方法
-- **Cross-Encoder 重排**：比向量相似度更精准的相关性评估，但计算量大，所以仅对 RRF 融合后的 Top-20 重排
-- **Query Rewrite**：规则驱动（同义词、全角转换），无需模型推理，延迟低
-- **Rerank 降级**：Rerank API 失败时直接返回 RRF 结果，保障服务可用性
+### 受限预算下的结果
 
-### 4.3 聊天会话存储
+78 份合成工单中有 54 个故障，其中 18 个含多个根因。每单最多调用四次业务工具，必须正确返回全部根因。下表的两次模型复测使用相同工单。模型在线调用，工具响应使用冻结的观测数据。
 
-```
-WebSocket 消息
-    │
-    ▼
-ChatHandler
-    │
-    ▼
-redisTemplate.opsForList().rightPush()   ← List 类型
-    │
-    ▼
-Redis Key: conversation:{conversationId}
-    │
-    ▼
-前端 /api/v1/users/conversation (GET)
-    │
-    ▼
-redisTemplate.opsForList().range()      ← 必须用 List 类型读取
-```
+| 策略 | 根因完全匹配 | 组合故障完全匹配 | 工具调用总数 |
+|---|---:|---:|---:|
+| 固定顺序 | 22/54 | 5/18 | 300 |
+| 条件分支 | 31/54 | 8/18 | 296 |
+| 本地自适应 | 34/54 | 10/18 | 296 |
+| Flash 低思考，降低并发后复测 1 | 33/54 | 9/18 | 299 |
+| Flash 低思考，降低并发后复测 2 | 30/54 | 8/18 | 299 |
 
-**注意**：Redis Key 类型为 List，写用 `rightPush`，读必须用 `range`，不能用 `get`。此前曾因混用 `opsForValue().get()` 导致 WRONGTYPE 错误。
+在这两个批次中，模型比固定顺序多识别了故障，表现接近条件分支。其余批次出现过输出截断和网络中断。四次预算不足以提交任何写入申请。[完整口径、失败批次及逐题记录](docs/kbdoctor-results.md) 说明这些限制。
 
----
+## 应用启动
 
-## 五、数据模型
+### 后端
 
-### 5.1 核心实体关系
+1. 复制 [环境变量模板](.env.example) 为根目录的 `.env` 并填写本地凭据。Spring 从启动工作目录读取该文件。使用独立的数据库、缓存和存储密码。JWT 使用 32 字节随机值的 Base64 编码。已有数据库请先核对模型配置加密密钥，避免失去对已保存凭据的访问。
+2. 准备 MySQL 8、Redis、MinIO、Kafka、Elasticsearch 8.10.4 和 IK 分词插件。[开发环境 Compose](docs/docker-compose.yaml) 含 Linux 挂载目录和固定端口，启动前请核对目录、端口和现有容器。ES 插件安装需要联网。MinIO 的上传桶名为 `uploads`。
+3. 按需配置 LLM、Embedding 与重排服务。默认向量维度为 2048。首次创建管理员时临时开启 `ADMIN_BOOTSTRAP_ENABLED` 并设置强密码，创建后关闭。
+4. 需要诊断时设置 `KBDOCTOR_ENABLED=true`。默认不启用付费模型或修复。使用配置模板启动应用前可先检查 Compose 参数。
 
-```
-User (用户)
-  ├── id (Long, PK)
-  ├── username
-  ├── password (BCrypt)
-  └── orgTags (组织标签列表)
-
-Document (文档)
-  ├── id (Long, PK)
-  ├── fileMd5 (唯一索引)
-  ├── fileName
-  ├── fileSize
-  ├── parseStatus (MERGING / PARSING / VECTORIZING / DONE / FAILED)
-  ├── chunkCount
-  ├── orgTag
-  └── isPublic
-
-ChunkInfo (分片信息)
-  ├── id (Long, PK)
-  ├── fileMd5
-  ├── chunkIndex
-  ├── chunkSize
-  └── status
+```sh
+docker compose --env-file .env -f docs/docker-compose.yaml config --quiet
+docker compose --env-file .env -f docs/docker-compose.yaml up -d
+mvn spring-boot:run
 ```
 
-### 5.2 Elasticsearch Index Mapping
+后端默认监听 8081。启用诊断会创建任务、工单和审计表。模型规划需要单独开启 `KBDOCTOR_MODEL_ENABLED` 并配置活动提供方。恢复需要 `KBDOCTOR_REPAIR_ENABLED`，执行时可能调用外部向量服务产生费用。
 
-```json
-{
-  "mappings": {
-    "properties": {
-      "content": { "type": "text", "analyzer": "ik_max_word" },
-      "content_vector": { "type": "dense_vector",
-        "dims": 1536,
-        "index": true,
-        "similarity": "cosine" },
-      "fileMd5": { "type": "keyword" },
-      "fileName": { "type": "text" },
-      "orgTag": { "type": "keyword" },
-      "isPublic": { "type": "boolean" },
-      "chunkIndex": { "type": "integer" }
-    }
-  }
-}
+### 前端
+
+在 `frontend` 目录运行。验证环境为 Node.js 24、pnpm 10。前端保留 KnowLink 的知识库界面，诊断与审批通过管理员 API 操作。
+
+```sh
+pnpm install --frozen-lockfile
+pnpm run dev
 ```
 
----
+### 管理员 API
 
-## 六、多租户安全设计
+下列路径相对于 `/api/v1/admin/kbdoctor`。需使用有管理员权限的登录身份。
 
-### 6.1 Organization Tag 体系
+| 请求 | 用途 |
+|---|---|
+| `POST /v2?strategy=ADAPTIVE&profile=TRIAGE` | 用有限预算诊断，查看[请求样例](docs/kbdoctor-field.md) |
+| `POST /v2?strategy=BRANCH&profile=AMPLE` | 允许完成六项取证与有限复核 |
+| `GET /{id}` | 查询诊断、版本和审计事件 |
+| `POST /{id}/approve` | 提交原工单、版本和动作，复核后执行 |
+| `POST /{id}/reject` | 拒绝待审批提案 |
 
-- 每个用户/文档带有 `orgTag`（组织标签），可在多个组织中
-- JWT 中嵌入 `primaryOrg` 和 `orgTags[]`
-- 所有 ES 查询强制带上 `orgTag` 过滤
-- `OrganizationTagAuthorizationFilter` 在请求级别校验数据归属
+## 代码与文档导航
 
-### 6.2 文档可见性
+- [诊断循环](src/main/java/com/yizhaoqi/smartpai/doctor/DoctorV2.java) · [故障假设与证据](src/main/java/com/yizhaoqi/smartpai/doctor/DoctorHypotheses.java) · [模型规划器](src/main/java/com/yizhaoqi/smartpai/doctor/DoctorV2Planner.java)
+- [审批与修复](src/main/java/com/yizhaoqi/smartpai/doctor/DoctorService.java) · [索引切换](src/main/java/com/yizhaoqi/smartpai/doctor/DoctorIndex.java) · [集成测试](src/test/java/com/yizhaoqi/smartpai/doctor/DoctorLabIT.java)
+- [72 例固定回归](docs/kbdoctor-evaluation.md) · [历史模型实验](docs/kbdoctor-deepseek.md) · [多因诊断](docs/kbdoctor-v2.md) · [工单分组与标注](docs/kbdoctor-v3-data.md)
 
-| 条件 | 可见性 |
-|------|--------|
-| `is_public = true` 且 `orgTag` 匹配 | 同一组织内所有用户可见 |
-| `is_public = false` 且 `orgTag` 匹配 | 仅上传者可见 |
-| `orgTag` 不匹配 | 不可见 |
-
----
-
-## 七、前端架构
-
-```
-frontend/
-├── src/
-│   ├── handler/websocket/     ← WebSocket 客户端封装
-│   │   ├── index.ts           ← 连接管理与心跳
-│   │   └── message.ts         ← 消息解析与分发
-│   ├── service/              ← API 调用层（一域一文件）
-│   ├── store/                ← Pinia 状态管理
-│   │   ├── modules/
-│   │   │   ├── auth.ts       ← 登录/Token 状态
-│   │   │   ├── chat.ts       ← 对话状态
-│   │   │   └── theme.ts      ← 主题配置
-│   │   └── index.ts
-│   └── views/
-│       ├── chat/             ← 对话页面
-│       │   ├── index.vue
-│       │   ├── modules/
-│       │   │   ├── chat-message.vue
-│       │   │   └── input-box.vue
-│       │   └── chat.vue
-│       └── knowledge-base/    ← 知识库页面
-```
-
-**状态管理要点**：
-- `chat.ts`：管理对话历史、WebSocket 消息缓存、输入状态
-- `auth.ts`：JWT Token 存储，自动刷新机制
-- `theme.ts`：Naive UI 主题配置本地持久化
-
----
-
-## 八、待优化点分析
-
-### 8.1 高优先级
-
-| 问题 | 描述 | 影响 |
-|------|------|------|
-| **MinerU 解析超时** | API 响应慢时无超时机制，可能阻塞 Consumer | 文件处理卡住 |
-| **无重试队列** | Kafka 消费失败后仅记日志，无重试策略 | 部分文件丢失 |
-| **ES 索引无版本管理** | 文档更新后直接覆盖，旧的 chunk 未清理 | 存储浪费 |
-| **无增量索引** | 文档更新需全量删除后重建 | 性能浪费 |
-
-### 8.2 中优先级
-
-| 问题 | 描述 | 影响 |
-|------|------|------|
-| **Rerank API 无缓存** | 相同 query 的 Rerank 结果无缓存 | API 成本 |
-| **会话无 TTL** | Redis 会话 Key 永不过期 | 内存持续增长 |
-| **无链路追踪** | 日志分散，定位问题困难 | 运维成本 |
-| **跨组织搜索无隔离测试** | 单元测试覆盖不足 | 安全风险 |
-
-### 8.3 低优先级
-
-| 问题 | 描述 | 影响 |
-|------|------|------|
-| **WebSocket 重连策略** | 连接断开后重连间隔固定 | 用户体验 |
-| **文档解析不支持分页** | 大文件全量加载到内存 | OOM 风险 |
-| **无导出功能** | 对话记录无法导出 | 业务需求 |
-
----
-
-## 九、与同类型开源项目对比
-
-| 维度 | KnowLink | Dify | FastGPT |
-|------|---------|------|---------|
-| **多租户** | OrgTag + JWT | 团队/工作组 | 命名空间隔离 |
-| **文档解析** | MinerU + Tika 降级 | CSV/JSON 为主 | JSON/TXT |
-| **Rerank** | Cross-Encoder | 无 | 无 |
-| **架构复杂度** | 中（Kafka 异步） | 低（同步处理） | 中 |
-| **私有化友好度** | 高（全部自托管） | 高 | 高 |
-| **前端定制化** | Vue3 自研 | React 自研 | React 自研 |
-
----
-
-## 十、运维与部署
-
-### 10.1 基础设施依赖
-
-```
-docs/docker-compose.yaml 定义了：
-MySQL 8.0         → 3306
-Redis 7.0         → 6379
-Kafka 3.2.1       → 9092 (PLAINTEXT)
-Elasticsearch 8.10 → 9200 (安全层认证)
-MinIO 8.5         → 19000 (API) / 19001 (Console)
-```
-
-### 10.2 健康检查
-
-- **MySQL**：JPA 启动时自动检测连接
-- **Redis**：`redis-cli ping` 验证
-- **ES**：`GET /_cluster/health`
-- **Kafka**：`kafka-topics --describe`
-- **MinIO**：`mc alias list`
-
-### 10.3 关键配置项
-
-| 配置 | 说明 | 生产建议 |
-|------|------|---------|
-| `security.allowed-origins` | WebSocket CORS 白名单 | 必须包含前端域名 |
-| `elasticsearch.scheme` | 本地默认 http | 生产使用 https |
-| `kafka.consumer.group-id` | 消费者组 ID | 多实例部署时必填 |
-| `rerank.enabled` | Rerank 功能开关 | 降级备用 |
-
----
-
-## 附录：关键文件索引
-
-| 文件路径 | 职责 |
-|---------|------|
-| `src/main/java/.../SmartPaiApplication.java` | 应用启动入口 |
-| `src/main/java/.../consumer/FileProcessingConsumer.java` | Kafka 异步文档处理 |
-| `src/main/java/.../service/ChatHandler.java` | WebSocket 聊天处理器 |
-| `src/main/java/.../service/HybridSearchService.java` | RRF + Rerank 搜索服务 |
-| `src/main/java/.../service/QueryRewriteService.java` | 查询改写服务 |
-| `src/main/java/.../controller/ConversationController.java` | 对话历史 REST API |
-| `src/main/java/.../controller/AdminController.java` | 管理员面板 API |
-| `frontend/src/handler/websocket/index.ts` | WebSocket 前端客户端 |
-| `docs/docker-compose.yaml` | 基础设施编排 |
+项目在 KnowLink 的文档处理、检索和问答服务上扩展 KBDoctor。原有作者与组件声明保留在源码和前端包信息中。仓库许可见 [Apache License 2.0](LICENSE)。

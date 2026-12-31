@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "count": 30,
+  "families": 10,
+  "encoding": "UTF-8",
+  "lineEndings": "LF",
+  "registrationUtc": "2026-12-30T14:34:08Z",
+  "observationsUtc": "2026-12-30T14:35:04Z",
+  "labelsUtc": "2026-12-30T14:35:26Z",
+  "registrationSha256": "d9b698add3bc22bdd29b5fa3e3ae6d1c167f2481dda1a8238b4a58666e1a1caa",
+  "sha256": {
+    "confirm.tsv": "d564147ac887514a490d505ed07460e58397c41f8010084caa3dfda3b002ca35",
+    "confirm-labels.tsv": "c9a75df1bc5e7ac5ae9dc906f46bd38b5611307910295eea22a8b5afa98ef39d"
+  }
+}

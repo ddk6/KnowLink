@@ -10,6 +10,7 @@ import java.util.List;
 
 public interface DocumentVectorRepository extends JpaRepository<DocumentVector, Long> {
     List<DocumentVector> findByFileMd5(String fileMd5); // 查询某文件的所有分块
+    List<DocumentVector> findFirst2001ByFileMd5AndUserIdOrderByChunkId(String fileMd5, String userId);
 
     long countByFileMd5(String fileMd5);
 
