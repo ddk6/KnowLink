@@ -103,18 +103,13 @@ public class EmbeddingClient {
             return new EmbeddingUsageResult(all, totalTokens, currentModelVersion());
         } catch (WebClientResponseException e) {
             // 提供详细的API响应错误信息
-            logger.error("API调用失败 - 状态码: {}, 响应: {}, 请求头: {}",
-                    e.getStatusCode().value(),
-                    e.getResponseBodyAsString(),
-                    e.getHeaders());
+            logger.error("API调用失败 - 状态码: {}", e.getStatusCode().value());
             throw new RuntimeException(String.format(
                     "向量生成失败 - API错误: HTTP %d - %s",
                     e.getStatusCode().value(),
                     e.getResponseBodyAsString()), e);
         } catch (Exception e) {
-            logger.error("调用向量化 API 失败: {} - 类型: {}",
-                    e.getMessage(),
-                    e.getClass().getSimpleName(), e);
+            logger.error("调用向量化 API 失败 - 类型: {}", e.getClass().getSimpleName());
             throw new RuntimeException("向量生成失败: " + e.getMessage(), e);
         }
     }
@@ -129,9 +124,8 @@ public class EmbeddingClient {
         }
         requestBody.put("encoding_format", "float");
 
-        logger.debug("发送嵌入请求 - Provider: {}, 模型: {}, 维度: {}, 批次大小: {}, 文本预览: {}",
-                provider.provider(), provider.model(), provider.dimension(), batch.size(),
-                batch.isEmpty() ? "空" : batch.get(0).substring(0, Math.min(50, batch.get(0).length())) + "...");
+        logger.debug("发送嵌入请求 - Provider: {}, 模型: {}, 维度: {}, 批次大小: {}",
+                provider.provider(), provider.model(), provider.dimension(), batch.size());
 
         return buildClient(provider).post()
                 .uri("/embeddings")

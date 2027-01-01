@@ -69,6 +69,43 @@ public class DoctorService {
 
     public record Approval(@NotNull @Valid Incident incident, @NotBlank String version, @NotNull Action action) {}
 
+    public record RepairPlan(String traceId, long fileId, String version, long expiresAt, boolean enabled,
+                             Action action, String currentIndex, String candidateIndex, int previousChunks,
+                             Integer plannedChunks, String writeImpact, String rollback, String verification) {}
+
+    public RepairPlan plan(String id) {
+        var job = journal.get(id);
+        var action = job.report().decision().action();
+        if (!job.state().equals("PROPOSED") || action == Action.NONE)
+            throw new ResponseStatusException(CONFLICT, "当前没有待审批的修复");
+        Fact old = job.report().evidence().get(Tool.INDEX);
+        return new RepairPlan(id, job.fileId(), job.version(), job.created() + DoctorJournal.APPROVAL_MS, repairEnabled,
+                action, old.reference(), DoctorIndex.candidateName(id), old.count(),
+                action == Action.REINDEX ? job.report().evidence().get(Tool.CHUNKS).count() : null,
+                "只替换目标文档，克隆期间冻结整个源索引的写入，需协调其他写入任务",
+                "仅在旧索引受保护且两侧版本未变化时尝试回切，否则保留现场转人工",
+                "切换前校验候选索引，切换后核对目标条款、独立对照摘要与数据版本");
+    }
+
+    public record Recovery(String traceId, String state, String original, String expectedCandidate,
+                           boolean switchRecorded, String observation, long approvedAt) {}
+
+    public List<Recovery> recovery() {
+        return journal.activeRepairs().stream().map(job -> {
+            String old = job.report().evidence().get(Tool.INDEX).reference();
+            String observation;
+            try {
+                observation = index.recoveryObservation(old, job.traceId());
+            } catch (java.io.IOException | RuntimeException unavailable) {
+                observation = "UNAVAILABLE";
+            }
+            long approved = job.audit().stream().filter(e -> "APPROVED".equals(e.event()))
+                    .mapToLong(DoctorJournal.Event::at).max().orElse(0);
+            return new Recovery(job.traceId(), job.state(), old, DoctorIndex.candidateName(job.traceId()),
+                    job.candidate() != null, observation, approved);
+        }).toList();
+    }
+
     public DoctorJournal.Job diagnoseV2(Incident input, DoctorV2.Strategy strategy, DoctorV2.Profile profile, String actor) {
         if (strategy == DoctorV2.Strategy.MODEL && !modelEnabled)
             throw new ResponseStatusException(FORBIDDEN, "未启用模型调用");
@@ -100,7 +137,7 @@ public class DoctorService {
         return journal.get(id);
     }
 
-    private String version(Incident input, Report report) {
+    String version(Incident input, Report report) {
         try {
             return DigestUtils.sha256Hex(json.writeValueAsBytes(List.of(input, new TreeMap<>(report.evidence()),
                     report.decision().action())));

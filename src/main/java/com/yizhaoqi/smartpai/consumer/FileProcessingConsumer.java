@@ -15,6 +15,7 @@ import com.yizhaoqi.smartpai.service.ParseService;
 import com.yizhaoqi.smartpai.service.VectorizationService;
 import io.minio.errors.*;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Service;
@@ -43,6 +44,8 @@ public class FileProcessingConsumer {
     private KafkaConfig kafkaConfig;
     @Autowired(required = false)
     private DoctorJournal doctorJournal;
+    @Autowired(required = false)
+    private TrackedIngest trackedIngest;
 
 
     public FileProcessingConsumer(
@@ -70,6 +73,14 @@ public class FileProcessingConsumer {
     //如果 Tika 解析也失败，更新任务状态为 FAILED
     //如果解析成功，更新任务状态为 COMPLETED
     @KafkaListener(topics = "#{kafkaConfig.getFileProcessingTopic()}", groupId = "#{kafkaConfig.getFileProcessingGroupId()}")
+    public void consume(ConsumerRecord<String, FileProcessingTask> record) {
+        if (trackedIngest != null && record.value().getTraceId() != null) {
+            trackedIngest.process(record);
+        } else {
+            processTask(record.value());
+        }
+    }
+
     public void processTask(FileProcessingTask task) {
         if (doctorJournal != null) doctorJournal.received(task.getTraceId());
         log.info("Received task: traceId={}, fileMd5={}", task.getTraceId(), task.getFileMd5());
@@ -196,27 +207,30 @@ public class FileProcessingConsumer {
                 parseResult.getChunks().size(), task.getFileMd5());
 
         for (MinerUService.TextChunk minerUChunk : parseResult.getChunks()) {
-            DocumentVector vector = new DocumentVector();
-            vector.setFileMd5(task.getFileMd5());
-            vector.setChunkId(minerUChunk.getChunkId());
-            vector.setTextContent(minerUChunk.getContent());
-            vector.setPageNumber(minerUChunk.getPageNumber());
-            vector.setAnchorText(minerUChunk.getAnchorText());
-            vector.setUserId(task.getUserId());
-            vector.setOrgTag(task.getOrgTag());
-            vector.setPublic(task.isPublic());
-
-            // V3 metadata
-            vector.setSectionPath(minerUChunk.getSectionPath());
-            vector.setChunkType(minerUChunk.getChunkType());
-            vector.setKeyClause(minerUChunk.isKeyClause());
-            vector.setTokenCount(minerUChunk.getTokenCount());
-
-            documentVectorRepository.save(vector);
+            documentVectorRepository.save(minerVector(task, minerUChunk));
         }
-
         log.info("[MinerU] 保存 chunks 完成: fileMd5={}, count={}",
                 task.getFileMd5(), parseResult.getChunks().size());
+    }
+
+    static DocumentVector minerVector(FileProcessingTask task, MinerUService.TextChunk minerUChunk) {
+        DocumentVector vector = new DocumentVector();
+        vector.setFileMd5(task.getFileMd5());
+        vector.setChunkId(minerUChunk.getChunkId());
+        vector.setTextContent(minerUChunk.getContent());
+        vector.setPageNumber(minerUChunk.getPageNumber());
+        vector.setAnchorText(minerUChunk.getAnchorText());
+        vector.setUserId(task.getUserId());
+        vector.setOrgTag(task.getOrgTag());
+        vector.setPublic(task.isPublic());
+
+        // V3 metadata
+        vector.setSectionPath(minerUChunk.getSectionPath());
+        vector.setChunkType(minerUChunk.getChunkType());
+        vector.setKeyClause(minerUChunk.isKeyClause());
+        vector.setTokenCount(minerUChunk.getTokenCount());
+
+        return vector;
     }
 
     /**
@@ -273,6 +287,10 @@ public class FileProcessingConsumer {
     //为啥要保存解析结果？因为MinerU解析结果是一个JSON文件，包含解析后的文本内容、布局信息、元数据等
     //我们需要将这些信息保存到数据库中，方便后续的检索和分析
     private void saveMinerUResult(String fileMd5, MinerUService.MinerUParseResult parseResult) {
+        mineruParseResultRepository.save(minerResult(fileMd5, parseResult));
+    }
+
+    static MinerUParseResult minerResult(String fileMd5, MinerUService.MinerUParseResult parseResult) {
         MinerUParseResult entity = new MinerUParseResult();
         entity.setFileMd5(fileMd5);
         entity.setFullMd(parseResult.getFullMd());
@@ -281,13 +299,7 @@ public class FileProcessingConsumer {
         entity.setMineruBatchId(parseResult.getMineruBatchId());
         entity.setParseStatus(parseResult.getParseStatus());
         entity.setParseError(parseResult.getParseError());
-        mineruParseResultRepository.save(entity);
-        log.info("[MinerU] 解析结果已保存: fileMd5={}", fileMd5);
-        //把minerU的解析结果保存到数据库中 以便后续的分块和向量化
-        //分块也是先从数据库中获取解析结果，再进行分块操作
-        //分完块后，需要将分块结果保存到数据库中
-        //然后再从数据库中获取分块结果，进行向量化操作
-        //这个过程中用到了两次数据库操作，一次是保存解析结果，一次是保存分块结果
+        return entity;
     }
 
     /**
@@ -319,7 +331,7 @@ public class FileProcessingConsumer {
     /**
      * 判断是否为 MinerU 相关错误（用于决定是否降级）
      */
-    private boolean isMinerURelatedError(Exception e) {
+    static boolean isMinerURelatedError(Exception e) {
         String message = e.getMessage() != null ? e.getMessage().toLowerCase() : "";
         return message.contains("mineru") ||
                 message.contains("timeout") ||

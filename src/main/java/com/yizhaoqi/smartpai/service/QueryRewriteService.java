@@ -199,8 +199,8 @@ public class QueryRewriteService {
 
         RewriteResult result = new RewriteResult(finalQuery.trim(), original, expandedTerms);
 
-        logger.debug("[QueryRewriteService] 原始查询: {}, WWW过滤后: {}, 同义词扩展: {}, 最终查询: {}",
-                original, processed, expandedTerms, finalQuery);
+        logger.debug("[QueryRewriteService] 改写发生变化: {}, 扩展词数: {}",
+                !original.equals(result.rewrittenQuery()), expandedTerms.size());
 
         return result;
     }

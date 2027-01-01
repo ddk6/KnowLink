@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yizhaoqi.smartpai.config.MinerUProperties;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -19,10 +20,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
-import java.util.stream.Collectors;
-import java.util.regex.Matcher;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -45,6 +44,12 @@ public class MinerUService {
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
     private final com.yizhaoqi.smartpai.client.DeepSeekClient deepSeekClient;
+    private MinerUImageDescriber images;
+
+    @Autowired(required = false)
+    void setImageDescriber(MinerUImageDescriber images) {
+        this.images = images;
+    }
 
     public MinerUService(MinerUProperties properties,
                          ObjectMapper objectMapper,
@@ -271,7 +276,7 @@ public class MinerUService {
             }
 
             // V3 语义感知切分 - 利用 content_list_v2.json 实现结构化切分
-            List<TextChunk> chunks = parseMarkdownWithStructure(contentJson, fullMd);
+            List<TextChunk> chunks = parseMarkdownWithStructure(contentJson, fullMd, zipPath);
 
             MinerUParseResult result = new MinerUParseResult();
             result.setFullMd(fullMd);
@@ -420,6 +425,12 @@ public class MinerUService {
      * V3 语义感知切分 - 利用 content_list_v2.json 实现结构化切分
      */
     public List<TextChunk> parseMarkdownWithStructure(String contentJson, String fullMd) {
+        return parseMarkdownWithStructure(contentJson, fullMd, null);
+    }
+
+    List<TextChunk> parseMarkdownWithStructure(String contentJson, String fullMd, Path zipPath) {
+        Function<JsonNode, String> describe = images != null && zipPath != null
+                ? images.forArchive(zipPath) : ignored -> "";
         List<TextChunk> chunks = new ArrayList<>();
 
         if ((contentJson == null || contentJson.isBlank()) && (fullMd == null || fullMd.isBlank())) {
@@ -438,7 +449,7 @@ public class MinerUService {
                     JsonNode firstElement = root.get(0);
                     if (firstElement.isArray()) {
                         log.debug("[MinerU] 检测到 V2 页面结构，共 {} 页", root.size());
-                        return parseContentListV2(root);
+                        return parseContentListV2(root, describe);
                     } else {
                         log.debug("[MinerU] V1 content_list 扁平数组，降级到 parseMarkdownFallback");
                         return parseMarkdownFallback(fullMd);
@@ -449,7 +460,7 @@ public class MinerUService {
                 JsonNode contentList = root.get("content_list_v2");
                 if (contentList != null && contentList.isArray()) {
                     log.debug("[MinerU] content_list_v2 数组大小: {}", contentList.size());
-                    return parseContentListV2(contentList);
+                    return parseContentListV2(contentList, describe);
                 }
 
                 log.warn("[MinerU] 无法识别 JSON 结构，根节点: {}", root.getNodeType());
@@ -462,524 +473,183 @@ public class MinerUService {
         return parseMarkdownFallback(fullMd);
     }
 
-    /**
-     * 解析 content_list_v2.json 结构
-     * V2 结构：顶层是页面数组 [[page0_blocks], [page1_blocks], ...]
-     * 每个 block 有 type + content (content 是对象，不是字符串)
-     */
-    private List<TextChunk> parseContentListV2(JsonNode contentList) {
+    private static final Pattern CLAUSE_START = Pattern.compile(
+            "^第\\s*[零〇一二三四五六七八九十百千万两0-9０-９]+\\s*[条章节款项编部分]");
+    private static final Pattern NEW_ITEM = Pattern.compile(
+            "^(?:[（(][一二三四五六七八九十0-9０-９a-zA-Z]+[)）]|[一二三四五六七八九十0-9０-９]+[、.．)）]|"
+            + "附件|附录|表\\s*\\d|图\\s*\\d|[•●◆#]|[-*]\\s)");
+    private static final Pattern END_SENTENCE = Pattern.compile("[。！？!?；;.…：:][”’）)】」]*$");
+
+    private record Paragraph(String text, int firstPage, int lastPage) {}
+
+    private List<TextChunk> parseContentListV2(JsonNode pages, Function<JsonNode, String> describe) {
         List<TextChunk> chunks = new ArrayList<>();
-        int chunkId = 0;
-        StringBuilder currentSectionContent = new StringBuilder();
-        String currentSectionPath = "";
-        int currentPage = 1;
-        boolean isKeyClause = false;
-
-        // V2 顶层是页面数组
-        if (!contentList.isArray()) {
-            log.warn("[MinerU] V2 contentList 不是数组，跳过");
-            return chunks;
-        }
-
-        log.debug("[MinerU] V2 解析：共 {} 页", contentList.size());
-
-        // 遍历每一页
-        for (int pageIdx = 0; pageIdx < contentList.size(); pageIdx++) {
-            JsonNode pageBlocks = contentList.get(pageIdx);
-            if (!pageBlocks.isArray()) continue;
-
-            log.debug("[MinerU] V2 解析第 {} 页，共 {} 个块", pageIdx, pageBlocks.size());
-
-            // 遍历当前页的每个块
-            for (JsonNode block : pageBlocks) {
+        var headings = new java.util.TreeMap<Integer, String>();
+        String path = "";
+        int budget = MAX_TOKEN_NORMAL;
+        Paragraph pending = null;
+        for (int i = 0; i < pages.size(); i++) {
+            int page = i + 1;
+            if (!pages.get(i).isArray()) continue;
+            for (JsonNode block : pages.get(i)) {
                 String type = block.path("type").asText("");
-                JsonNode contentObj = block.path("content");
-
-                // 提取文本内容
-                String text = extractTextFromV2Block(type, contentObj);
-                // 注意：table 类型返回空字符串，但需要进入 switch 处理表格，不能跳过
-                if (text.isBlank() && !"table".equals(type)) {
-                    continue;
+                JsonNode body = block.path("content");
+                if (type.equals("page_header") || type.equals("page_footer") || type.equals("page_number")) continue;
+                String text = extractTextFromV2Block(type, body).strip();
+                if (text.isEmpty() && (type.equals("image") || type.equals("chart"))) {
+                    text = labelled("[图片·模型补述] ", describe.apply(body));
+                }
+                if (type.equals("paragraph") && pending != null && pending.lastPage() + 1 == page
+                        && isContinuation(pending.text(), text, path)) {
+                    String joined = pending.text() + text;
+                    // Do not invent a page assignment for pieces of an oversized merged clause.
+                    if (estimateTokens(joined) <= budget) {
+                        pending = new Paragraph(joined, pending.firstPage(), page);
+                        continue;
+                    }
                 }
 
-                // 计算页码 (pageIdx 从 0 开始，转为 1 开始)
-                // 注意：block 内的 page_idx 是块在页面内的索引，不是 PDF 页码
-                // PDF 真实页码应该用 pageIdx（数组索引）+ 1
-                int pageNum = pageIdx + 1;
-
-                // 根据 type 处理
+                String lead = "";
+                if (type.equals("list")) {
+                    lead = block.path("lead").asText("").strip();
+                    if (lead.isEmpty()) {
+                        String candidate = inline(body.path("content")).strip();
+                        if (isLead(candidate)) lead = candidate;
+                    }
+                    if (lead.isEmpty() && pending != null && page - pending.lastPage() <= 1
+                            && isLead(pending.text()) && hasListItems(body)) {
+                        lead = pending.text();
+                        // A previous page must keep its own source anchor.
+                        if (pending.firstPage() == page) pending = null;
+                    }
+                }
+                if (pending != null) {
+                    emit(chunks, pending, path, budget);
+                    pending = null;
+                }
                 switch (type) {
-                    case "title", "paragraph" -> {
-                        // 保存上一个 section
-                        if (currentSectionContent.length() > 0) {
-                            List<TextChunk> sectionChunks = splitSectionText(
-                                    currentSectionContent.toString(),
-                                    currentSectionPath,
-                                    isKeyClause ? MAX_TOKEN_KEY_CLAUSE : MAX_TOKEN_NORMAL,
-                                    chunkId,
-                                    currentPage
-                            );
-                            chunks.addAll(sectionChunks);
-                            chunkId = sectionChunks.isEmpty() ? chunkId : sectionChunks.get(sectionChunks.size() - 1).getChunkId() + 1;
-                            if (!sectionChunks.isEmpty()) {
-                                currentPage = sectionChunks.get(sectionChunks.size() - 1).getPageNumber() + 1;
-                            }
-                            currentSectionContent = new StringBuilder();
-                        }
-
-                        // 处理新标题
-                        if ("title".equals(type)) {
-                            int level = contentObj.path("level").asInt(1);
-                            currentSectionPath = buildSectionPath(currentSectionPath, text, level);
-                            isKeyClause = isKeyClauseTitle(text);
-                        }
-
-                        // paragraph 添加到当前 section
-                        if ("paragraph".equals(type)) {
-                            if (currentSectionContent.length() > 0) {
-                                currentSectionContent.append("\n\n");
-                            }
-                            currentSectionContent.append(text);
-                        }
+                    case "title" -> {
+                        if (text.isEmpty()) continue;
+                        int level = Math.max(1, body.path("level").asInt(1));
+                        headings.tailMap(level).clear();
+                        headings.put(level, text);
+                        path = String.join(" > ", headings.values());
+                        budget = isKeyClauseTitle(text) ? MAX_TOKEN_KEY_CLAUSE : MAX_TOKEN_NORMAL;
                     }
-                    case "table" -> {
-                        // 保存当前 section
-                        if (currentSectionContent.length() > 0) {
-                            List<TextChunk> sectionChunks = splitSectionText(
-                                    currentSectionContent.toString(),
-                                    currentSectionPath,
-                                    isKeyClause ? MAX_TOKEN_KEY_CLAUSE : MAX_TOKEN_NORMAL,
-                                    chunkId,
-                                    currentPage
-                            );
-                            chunks.addAll(sectionChunks);
-                            chunkId = sectionChunks.isEmpty() ? chunkId : sectionChunks.get(sectionChunks.size() - 1).getChunkId() + 1;
-                            if (!sectionChunks.isEmpty()) {
-                                currentPage = sectionChunks.get(sectionChunks.size() - 1).getPageNumber() + 1;
-                            }
-                            currentSectionContent = new StringBuilder();
-                        }
-
-                        // 处理表格
-                        List<TextChunk> tableChunks = parseTableChunkV2(contentObj, currentSectionPath, chunkId, pageNum);
-                        chunks.addAll(tableChunks);
-                        if (!tableChunks.isEmpty()) {
-                            chunkId = tableChunks.get(tableChunks.size() - 1).getChunkId() + 1;
-                        }
+                    case "paragraph" -> {
+                        if (!text.isEmpty()) pending = new Paragraph(text, page, page);
                     }
+                    case "table" -> addTable(chunks, body, path, page);
                     case "list" -> {
-                        // 保存当前 section
-                        if (currentSectionContent.length() > 0) {
-                            List<TextChunk> sectionChunks = splitSectionText(
-                                    currentSectionContent.toString(),
-                                    currentSectionPath,
-                                    isKeyClause ? MAX_TOKEN_KEY_CLAUSE : MAX_TOKEN_NORMAL,
-                                    chunkId,
-                                    currentPage
-                            );
-                            chunks.addAll(sectionChunks);
-                            chunkId = sectionChunks.isEmpty() ? chunkId : sectionChunks.get(sectionChunks.size() - 1).getChunkId() + 1;
-                            if (!sectionChunks.isEmpty()) {
-                                currentPage = sectionChunks.get(sectionChunks.size() - 1).getPageNumber() + 1;
-                            }
-                            currentSectionContent = new StringBuilder();
+                        List<String> items = new ArrayList<>();
+                        for (JsonNode item : body.path("list_items")) {
+                            String value = inline(item).strip();
+                            if (!value.isEmpty()) items.add(value);
                         }
-
-                        // 处理列表
-                        List<TextChunk> listChunks = parseListChunkV2(block, contentObj, currentSectionPath, chunkId, pageNum);
-                        chunks.addAll(listChunks);
-                        if (!listChunks.isEmpty()) {
-                            chunkId = listChunks.get(listChunks.size() - 1).getChunkId() + 1;
-                        }
+                        addGroups(chunks, lead, items, path, page, "list", MAX_TOKEN_NORMAL);
                     }
                     default -> {
-                        // 其他类型（如 equation_interline, code 等），添加到当前 section
-                        if (currentSectionContent.length() > 0) {
-                            currentSectionContent.append("\n\n");
-                        }
-                        currentSectionContent.append(text);
+                        if (!text.isEmpty()) chunks.addAll(splitSectionText(text, path, budget, chunks.size(), page));
                     }
                 }
             }
         }
-
-        // 处理最后一个 section
-        if (currentSectionContent.length() > 0) {
-            List<TextChunk> sectionChunks = splitSectionText(
-                    currentSectionContent.toString(),
-                    currentSectionPath,
-                    isKeyClause ? MAX_TOKEN_KEY_CLAUSE : MAX_TOKEN_NORMAL,
-                    chunkId,
-                    currentPage
-            );
-            chunks.addAll(sectionChunks);
+        if (pending != null) {
+            emit(chunks, pending, path, budget);
         }
-
-        // 串联 prev/next
         linkNeighboringChunks(chunks);
-
-        log.info("[MinerU] V3 切分完成，共 {} 个 chunks", chunks.size());
         return chunks;
     }
 
-    /**
-     * 从 V2 块中提取文本内容
-     * V2 content 是对象，格式如：{"title_content": [...], "level": 1}
-     */
-    private String extractTextFromV2Block(String type, JsonNode contentObj) {
-        if (contentObj.isMissingNode() || contentObj.isNull()) {
-            return "";
-        }
+    private void emit(List<TextChunk> chunks, Paragraph pending, String path, int budget) {
+        List<TextChunk> pieces = splitSectionText(pending.text(), path, budget, chunks.size(), pending.firstPage());
+        for (TextChunk piece : pieces) piece.endPageNumber = pending.lastPage();
+        chunks.addAll(pieces);
+    }
 
-        switch (type) {
-            case "title" -> {
-                // {"title_content": [{"type": "text", "content": "..."}], "level": 1}
-                JsonNode titleContent = contentObj.path("title_content");
-                if (titleContent.isArray() && titleContent.size() > 0) {
-                    return titleContent.get(0).path("content").asText("");
-                }
-            }
-            case "paragraph" -> {
-                // {"paragraph_content": [{"type": "text", "content": "..."}]}
-                JsonNode paraContent = contentObj.path("paragraph_content");
-                if (paraContent.isArray() && paraContent.size() > 0) {
-                    return paraContent.get(0).path("content").asText("");
-                }
-            }
-            case "equation_interline" -> {
-                // {"equation_interline_content": [{"type": "text", "content": "..."}]}
-                JsonNode eqContent = contentObj.path("equation_interline_content");
-                if (eqContent.isArray() && eqContent.size() > 0) {
-                    return "[公式] " + eqContent.get(0).path("content").asText("");
-                }
-            }
-            case "list" -> {
-                // {"list_items": [{"type": "text", "content": "..."}]}
-                StringBuilder sb = new StringBuilder();
-                JsonNode listItems = contentObj.path("list_items");
-                if (listItems.isArray()) {
-                    for (JsonNode item : listItems) {
-                        String itemText = item.path("content").asText("");
-                        if (!itemText.isBlank()) {
-                            sb.append(itemText).append("\n");
-                        }
-                    }
-                }
-                return sb.toString().trim();
-            }
-            case "table" -> {
-                // table 不在这里处理，返回空，调用方会调用 parseTableChunkV2
-                return "";
-            }
+    private boolean isContinuation(String left, String right, String path) {
+        if (right.isBlank() || CLAUSE_START.matcher(right).find() || NEW_ITEM.matcher(right).find()
+                || END_SENTENCE.matcher(left).find()) return false;
+        return CLAUSE_START.matcher(left).find() || CLAUSE_START.matcher(path.substring(path.lastIndexOf('>') + 1).strip()).find()
+                || left.endsWith("，") || left.endsWith("、") || left.endsWith(",");
+    }
+
+    private boolean isLead(String text) {
+        return text.length() <= 100 && (text.endsWith("：") || text.endsWith(":"));
+    }
+
+    private boolean hasListItems(JsonNode body) {
+        for (JsonNode item : body.path("list_items")) {
+            if (!inline(item).isBlank()) return true;
+        }
+        return false;
+    }
+
+    private static String inline(JsonNode node) {
+        if (node.isTextual() || node.isNumber()) return node.asText();
+        if (node.isObject()) return inline(node.path("content"));
+        if (!node.isArray()) return "";
+        var text = new StringBuilder();
+        for (JsonNode span : node) text.append(inline(span));
+        return text.toString();
+    }
+
+    private String extractTextFromV2Block(String type, JsonNode body) {
+        return switch (type) {
+            case "title" -> inline(body.path("title_content"));
+            case "paragraph" -> inline(body.path("paragraph_content"));
+            case "equation_interline" -> labelled("[公式] ", inline(body.path("equation_interline_content")));
             case "image", "chart" -> {
-                // 图片/图表说明
-                JsonNode caption = contentObj.path("image_caption");
-                if (caption.isMissingNode()) caption = contentObj.path("chart_caption");
-                if (caption.isArray() && caption.size() > 0) {
-                    return "[图片] " + caption.get(0).asText("");
-                }
+                String caption = inline(body.path("image_caption"));
+                if (caption.isBlank()) caption = inline(body.path("chart_caption"));
+                yield labelled("[图片] ", caption);
             }
-            case "code", "algorithm" -> {
-                JsonNode codeBody = contentObj.path("code_body");
-                if (codeBody.isMissingNode()) codeBody = contentObj.path("algorithm_body");
-                if (!codeBody.isMissingNode() && !codeBody.isNull()) {
-                    return "[代码] " + codeBody.asText("");
-                }
-            }
-        }
-        return "";
+            case "code", "algorithm" -> labelled("[代码] ", inline(body.has("code_body")
+                    ? body.path("code_body") : body.path("algorithm_body")));
+            default -> "";
+        };
     }
 
-    /**
-     * V2 表格解析
-     * V3: 小表格(≤300 token)整体为1个chunk，大表格按行切分每行带表头
-     *
-     * 修复记录:
-     * 1. HTML 表格转为结构化文本，避免 embedding 噪声
-     * 2. caption 取所有元素拼接，而非只取第一个
-     * 3. 跳过 <table> 垃圾元素，正确识别表头行
-     * 4. 缺失 caption 时使用 sectionPath 作为语义锚点
-     */
-    private List<TextChunk> parseTableChunkV2(JsonNode contentObj, String sectionPath, int startChunkId, int startPage) {
-        List<TextChunk> chunks = new ArrayList<>();
-        try {
-            // 表格内容在 html 字段 (HTML 格式)
-            // V2 JSON 结构: {"type": "table", "content": {"html": "<table>...</table>", "table_caption": [...], ...}}
-            String tableBody = contentObj.path("html").asText("");
-            if (tableBody.isBlank()) {
-                log.debug("[MinerU] V2 表格 html 为空，跳过");
-                return chunks;
-            }
-
-            // table_caption 是数组，格式: [{"type": "text", "content": "..."}]
-            // 修复: 取所有 caption 元素拼接，而非只取第一个
-            JsonNode captionNode = contentObj.path("table_caption");
-            StringBuilder captionBuilder = new StringBuilder();
-            if (captionNode.isArray()) {
-                for (JsonNode cn : captionNode) {
-                    String text = cn.path("content").asText("");
-                    if (!text.isBlank()) {
-                        if (captionBuilder.length() > 0) {
-                            captionBuilder.append(" / ");
-                        }
-                        captionBuilder.append(text);
-                    }
-                }
-            }
-            String tableCaption = captionBuilder.toString();
-            log.info("[MinerU] V2 表格解析: caption=\"{}\", html 长度={}", tableCaption, tableBody.length());
-
-            // 估算 token 数
-            int totalTokens = estimateTokens(tableBody);
-            log.debug("[MinerU] V2 表格总 token 数: {}", totalTokens);
-
-            // 将 HTML 表格转为结构化文本
-            // 格式: "行名 | 2022 | 2023E | 2024E | 2025E"
-            String structuredTable = convertHtmlTableToText(tableBody, tableCaption);
-            if (structuredTable == null || structuredTable.isBlank()) {
-                log.warn("[MinerU] V2 表格结构化失败，使用原始 HTML");
-                structuredTable = tableBody;
-            }
-
-            // 小表格整体作为一个 chunk
-            if (totalTokens <= MAX_TOKEN_TABLE) {
-                // 修复: 缺失 caption 时使用 sectionPath 作为语义锚点
-                String anchorText = !tableCaption.isBlank() ? tableCaption
-                    : (!sectionPath.isBlank() ? sectionPath : "数据表");
-                String chunkText = anchorText + "\n" + structuredTable;
-                int chunkTokens = estimateTokens(chunkText);
-                TextChunk chunk = new TextChunk(startChunkId, chunkText, startPage, sectionPath, "table", false, chunkTokens);
-                chunks.add(chunk);
-                log.debug("[MinerU] V2 小表格(结构化)整体作为1个chunk, anchor=\"{}\"", anchorText);
-                return chunks;
-            }
-
-            // 大表格按行切分
-            String[] rows = structuredTable.split("\n");
-            log.debug("[MinerU] V2 大表格结构化后共 {} 行", rows.length);
-
-            if (rows.length <= 2) {
-                String anchorText = !tableCaption.isBlank() ? tableCaption : (!sectionPath.isBlank() ? sectionPath : "数据表");
-                String chunkText = anchorText + "\n" + structuredTable;
-                int chunkTokens = estimateTokens(chunkText);
-                TextChunk chunk = new TextChunk(startChunkId, chunkText, startPage, sectionPath, "table", false, chunkTokens);
-                chunks.add(chunk);
-                return chunks;
-            }
-
-            // 取前2行作为表头
-            String header = rows[0] + "\n" + rows[1];
-            int headerTokens = estimateTokens(header);
-            log.debug("[MinerU] V2 表格表头 token 数: {}, 表头内容: {}", headerTokens, header);
-
-            List<String> dataRows = new ArrayList<>();
-            for (int i = 2; i < rows.length; i++) {
-                dataRows.add(rows[i]);
-            }
-            log.debug("[MinerU] V2 表格数据行数: {}", dataRows.size());
-
-            List<String> currentRows = new ArrayList<>();
-            int currentTokens = headerTokens;
-            int page = startPage;
-            int chunkId = startChunkId;
-
-            for (String row : dataRows) {
-                int rowTokens = estimateTokens(row);
-                if (currentTokens + rowTokens > MAX_TOKEN_TABLE && !currentRows.isEmpty()) {
-                    String chunkText = header + "\n" + String.join("\n", currentRows);
-                    int chunkTokens = estimateTokens(chunkText);
-                    TextChunk chunk = new TextChunk(chunkId++, chunkText, page, sectionPath, "table", false, chunkTokens);
-                    chunks.add(chunk);
-                    page++;
-                    currentRows.clear();
-                    currentTokens = headerTokens;
-                }
-                currentRows.add(row);
-                currentTokens += rowTokens;
-            }
-
-            if (!currentRows.isEmpty()) {
-                String chunkText = header + "\n" + String.join("\n", currentRows);
-                int chunkTokens = estimateTokens(chunkText);
-                TextChunk chunk = new TextChunk(chunkId, chunkText, page, sectionPath, "table", false, chunkTokens);
-                chunks.add(chunk);
-            }
-
-            // 记录表格 chunk 详情
-            log.info("[MinerU] V2 表格切分完成，共 {} 个 chunks", chunks.size());
-            for (int i = 0; i < chunks.size(); i++) {
-                TextChunk c = chunks.get(i);
-                String preview = c.getContent().length() > 100 ? c.getContent().substring(0, 100) + "..." : c.getContent();
-                log.info("[MinerU]   chunk[{}]: page={}, tokens={}, preview=\"{}\"",
-                        i, c.getPageNumber(), c.getTokenCount(), preview.replace("\n", "\\n"));
-            }
-
-        } catch (Exception e) {
-            log.warn("[MinerU] V2 表格解析失败: {}", e.getMessage());
-        }
-        return chunks;
+    private String labelled(String prefix, String text) {
+        return text.isBlank() ? "" : prefix + text.strip();
     }
 
-    /**
-     * 将 HTML 表格转换为结构化文本
-     * 格式: "行名 | 2022 | 2023E | 2024E | 2025E"
-     *
-     * 修复 HTML 噪声问题:
-     * - 原始 HTML <table><tr><td>...</td>...</tr></table> 包含大量标签噪声
-     * - embedding 模型会把 <td> 和 </td> 当成语义内容
-     * - 生成模型容易在长 HTML 中间串行
-     *
-     * 使用正则表达式解析，不引入额外依赖
-     */
-    private String convertHtmlTableToText(String html, String caption) {
-        if (html == null || html.isBlank()) {
-            return null;
+    private void addTable(List<TextChunk> chunks, JsonNode body, String path, int page) {
+        String html = body.path("html").asText("");
+        if (html.isBlank()) html = inline(body.path("table_body"));
+        if (html.isBlank()) return;
+        String title = inline(body.path("table_caption")).strip();
+        String anchor = !title.isEmpty() ? "【" + title + "】" : path.isEmpty() ? "数据表" : path;
+        MinerUTable table = MinerUTable.parse(html);
+        if (table.rows().isEmpty()) {
+            String raw = anchor + "\n" + html;
+            chunks.add(new TextChunk(chunks.size(), raw, page, path, "table", false, estimateTokens(raw)));
+            return;
         }
-
-        try {
-            StringBuilder sb = new StringBuilder();
-            // 如果有 caption，作为表名注释
-            if (!caption.isBlank()) {
-                sb.append("【").append(caption).append("】\n");
-            }
-
-            // 提取所有 <tr>...</tr> 行
-            // 处理 <tr>xxx</tr> 或嵌套的 <tr>xxx<tr>xxx</tr>yyy</tr> 情况
-            Pattern rowPattern = Pattern.compile("<tr[^>]*>(.*?)</tr>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
-            Matcher rowMatcher = rowPattern.matcher(html);
-
-            while (rowMatcher.find()) {
-                String rowContent = rowMatcher.group(1);
-
-                // 提取单元格内容 <td>xxx</td> 或 <th>xxx</th>
-                Pattern cellPattern = Pattern.compile("<t[hd][^>]*>(.*?)</t[hd]>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
-                Matcher cellMatcher = cellPattern.matcher(rowContent);
-
-                List<String> cells = new ArrayList<>();
-                while (cellMatcher.find()) {
-                    // 清理单元格文本：移除 HTML 标签、多余空白
-                    String cellText = cellMatcher.group(1)
-                            .replaceAll("<[^>]+>", "")  // 移除所有 HTML 标签
-                            .replaceAll("\\s+", " ")     // 合并多余空白
-                            .trim();
-                    cells.add(cellText);
-                }
-
-                if (!cells.isEmpty()) {
-                    // 使用 | 分隔，格式: "指标名 | 值1 | 值2 | ..."
-                    sb.append(String.join(" | ", cells));
-                    sb.append("\n");
-                }
-            }
-
-            String result = sb.toString().trim();
-            if (result.isBlank()) {
-                log.warn("[MinerU] HTML 表格解析后为空，caption={}", caption);
-                return null;
-            }
-
-            log.debug("[MinerU] HTML 表格结构化成功，caption={}, 行数={}", caption,
-                    result.split("\n").length);
-            return result;
-
-        } catch (Exception e) {
-            log.warn("[MinerU] HTML 表格结构化失败: {}, 原始前200字符: {}",
-                    e.getMessage(),
-                    html.length() > 200 ? html.substring(0, 200) : html);
-            return null;
-        }
+        String header = table.header();
+        if (!title.isEmpty() || estimateTokens(html) <= MAX_TOKEN_TABLE) header = anchor + "\n" + header;
+        addGroups(chunks, header, table.rows(), path, page, "table", MAX_TOKEN_TABLE);
     }
 
-    /**
-     * V2 列表解析
-     * V3: 前导句 + 列表项合并，过长则保留前导句拆分
-     * @param block 完整 block 节点，用于提取 lead 字段
-     * @param contentObj block.content 节点，包含 list_items
-     */
-    private List<TextChunk> parseListChunkV2(JsonNode block, JsonNode contentObj, String sectionPath, int startChunkId, int startPage) {
-        List<TextChunk> chunks = new ArrayList<>();
-
-        // V2 列表结构: {"list_items": [...], "lead": "前导句"}，lead 在 block 级别，不在 content 中
-        JsonNode listItems = contentObj.path("list_items");
-        if (!listItems.isArray() || listItems.isEmpty()) {
-            return chunks;
-        }
-
-        // 提取前导句 - lead 在 block 级别
-        String lead = block.path("lead").asText("");
-        if (lead.isBlank()) {
-            // 尝试从 content 字段获取
-            lead = contentObj.path("content").asText("");
-            // 如果 content 看起来不像前导句，清空它
-            if (lead.length() > 100 || !lead.contains("：") && !lead.contains(":")) {
-                lead = "";
+    /** Keep indivisible items with their context. A single oversized row stays intact. */
+    private void addGroups(List<TextChunk> chunks, String prefix, List<String> items,
+                           String path, int page, String type, int limit) {
+        int prefixCost = estimateTokens(prefix);
+        int used = prefixCost;
+        var group = new ArrayList<String>();
+        for (String item : items) {
+            int cost = estimateTokens(item);
+            if (!group.isEmpty() && used + cost > limit) {
+                chunks.add(new TextChunk(chunks.size(), buildListChunkText(prefix, group), page, path, type, false, used));
+                group.clear();
+                used = prefixCost;
             }
+            group.add(item);
+            used += cost;
         }
-
-        // 构建完整列表文本 (前导句 + 列表项)
-        StringBuilder fullList = new StringBuilder();
-        if (!lead.isBlank()) {
-            fullList.append(lead).append("\n");
+        if (!group.isEmpty()) {
+            chunks.add(new TextChunk(chunks.size(), buildListChunkText(prefix, group), page, path, type, false, used));
         }
-        for (JsonNode item : listItems) {
-            String itemText = item.path("content").asText("");
-            if (!itemText.isBlank()) {
-                fullList.append(itemText).append("\n");
-            }
-        }
-
-        String listText = fullList.toString().trim();
-        if (listText.isBlank()) {
-            return chunks;
-        }
-
-        int totalTokens = estimateTokens(listText);
-        int leadTokens = lead.isBlank() ? 0 : estimateTokens(lead);
-
-        // 小列表整体作为一个 chunk
-        if (totalTokens <= MAX_TOKEN_NORMAL) {
-            TextChunk chunk = new TextChunk(startChunkId, listText, startPage, sectionPath, "list", false, totalTokens);
-            chunks.add(chunk);
-            return chunks;
-        }
-
-        // 大列表按项目拆分，每个 chunk 必须保留前导句
-        int chunkId = startChunkId;
-        int page = startPage;
-        List<String> currentItems = new ArrayList<>();
-        int currentTokens = leadTokens; // 从前导句的 token 数开始
-
-        for (JsonNode item : listItems) {
-            String itemText = item.path("content").asText("");
-            if (itemText.isBlank()) continue;
-
-            int itemTokens = estimateTokens(itemText);
-
-            // 如果加上这个 item 会超过限制
-            if (currentTokens + itemTokens > MAX_TOKEN_NORMAL && !currentItems.isEmpty()) {
-                // 保存当前 chunk，包含前导句
-                String chunkText = buildListChunkText(lead, currentItems);
-                int chunkTokens = leadTokens + currentItems.stream().mapToInt(this::estimateTokens).sum();
-                TextChunk chunk = new TextChunk(chunkId++, chunkText, page, sectionPath, "list", false, chunkTokens);
-                chunks.add(chunk);
-                page++;
-                currentItems.clear();
-                currentTokens = leadTokens; // 重置时也要包含前导句 token
-            }
-
-            currentItems.add(itemText);
-            currentTokens += itemTokens;
-        }
-
-        // 保存最后一个 chunk
-        if (!currentItems.isEmpty()) {
-            String chunkText = buildListChunkText(lead, currentItems);
-            int chunkTokens = leadTokens + currentItems.stream().mapToInt(this::estimateTokens).sum();
-            TextChunk chunk = new TextChunk(chunkId, chunkText, page, sectionPath, "list", false, chunkTokens);
-            chunks.add(chunk);
-        }
-
-        return chunks;
     }
 
     /**
@@ -1193,16 +863,14 @@ public class MinerUService {
         if (parts.length > 1) {
             // 有子标题，递归处理每个子部分
             int chunkId = startChunkId;
-            int page = startPage;
             for (String part : parts) {
                 part = part.trim();
                 if (part.isEmpty()) continue;
 
-                List<TextChunk> subChunks = splitSectionText(part, sectionPath, maxTokens, chunkId, page);
+                List<TextChunk> subChunks = splitSectionText(part, sectionPath, maxTokens, chunkId, startPage);
                 chunks.addAll(subChunks);
                 if (!subChunks.isEmpty()) {
                     chunkId = subChunks.get(subChunks.size() - 1).getChunkId() + 1;
-                    page = subChunks.get(subChunks.size() - 1).getPageNumber() + 1;
                 }
             }
             return chunks;
@@ -1224,7 +892,6 @@ public class MinerUService {
         StringBuilder currentChunk = new StringBuilder();
         int currentTokens = 0;
         int chunkId = startChunkId;
-        int page = startPage;
 
         for (String sentence : sentences) {
             sentence = sentence.trim();
@@ -1235,26 +902,23 @@ public class MinerUService {
             // 如果单个句子就超过限制，按词切
             if (sentenceTokens > maxTokens) {
                 if (currentChunk.length() > 0) {
-                    chunks.add(new TextChunk(chunkId++, currentChunk.toString().trim(), page, sectionPath, "text", isKeyClauseText(currentChunk.toString()), currentTokens));
+                    chunks.add(new TextChunk(chunkId++, currentChunk.toString().trim(), startPage, sectionPath, "text", isKeyClauseText(currentChunk.toString()), currentTokens));
                     currentChunk = new StringBuilder();
                     currentTokens = 0;
-                    page++;
                 }
                 // 按词分割超长句子
-                chunks.addAll(splitLongSentence(sentence, sectionPath, maxTokens, chunkId, page));
+                chunks.addAll(splitLongSentence(sentence, sectionPath, maxTokens, chunkId, startPage));
                 if (!chunks.isEmpty()) {
                     chunkId = chunks.get(chunks.size() - 1).getChunkId() + 1;
-                    page = chunks.get(chunks.size() - 1).getPageNumber() + 1;
                 }
                 continue;
             }
 
             // 如果添加这个句子会超过限制
             if (currentTokens + sentenceTokens > maxTokens && currentChunk.length() > 0) {
-                chunks.add(new TextChunk(chunkId++, currentChunk.toString().trim(), page, sectionPath, "text", isKeyClauseText(currentChunk.toString()), currentTokens));
+                chunks.add(new TextChunk(chunkId++, currentChunk.toString().trim(), startPage, sectionPath, "text", isKeyClauseText(currentChunk.toString()), currentTokens));
                 currentChunk = new StringBuilder();
                 currentTokens = 0;
-                page++;
             }
 
             if (currentChunk.length() > 0) {
@@ -1266,7 +930,7 @@ public class MinerUService {
 
         // 保存最后一个 chunk
         if (currentChunk.length() > 0) {
-            chunks.add(new TextChunk(chunkId, currentChunk.toString().trim(), page, sectionPath, "text", isKeyClauseText(currentChunk.toString()), currentTokens));
+            chunks.add(new TextChunk(chunkId, currentChunk.toString().trim(), startPage, sectionPath, "text", isKeyClauseText(currentChunk.toString()), currentTokens));
         }
 
         return chunks;
@@ -1283,7 +947,6 @@ public class MinerUService {
         StringBuilder currentChunk = new StringBuilder();
         int currentTokens = 0;
         int chunkId = startChunkId;
-        int page = startPage;
 
         for (String part : parts) {
             part = part.trim();
@@ -1292,10 +955,9 @@ public class MinerUService {
             int partTokens = estimateTokens(part);
 
             if (currentTokens + partTokens > maxTokens && currentChunk.length() > 0) {
-                chunks.add(new TextChunk(chunkId++, currentChunk.toString().trim(), page, sectionPath, "text", false, currentTokens));
+                chunks.add(new TextChunk(chunkId++, currentChunk.toString().trim(), startPage, sectionPath, "text", false, currentTokens));
                 currentChunk = new StringBuilder();
                 currentTokens = 0;
-                page++;
             }
 
             if (currentChunk.length() > 0) {
@@ -1306,24 +968,10 @@ public class MinerUService {
         }
 
         if (currentChunk.length() > 0) {
-            chunks.add(new TextChunk(chunkId, currentChunk.toString().trim(), page, sectionPath, "text", false, currentTokens));
+            chunks.add(new TextChunk(chunkId, currentChunk.toString().trim(), startPage, sectionPath, "text", false, currentTokens));
         }
 
         return chunks;
-    }
-
-    /**
-     * 构建层级路径
-     */
-    private String buildSectionPath(String parentPath, String currentTitle, int level) {
-        if (currentTitle == null || currentTitle.isBlank()) {
-            return parentPath;
-        }
-        if (parentPath.isEmpty()) {
-            return currentTitle;
-        }
-        // 根据 level 决定是替换同级别还是追加
-        return parentPath + " > " + currentTitle;
     }
 
     /**
@@ -1450,6 +1098,7 @@ public class MinerUService {
         private int chunkId;
         private String content;
         private int pageNumber;
+        private int endPageNumber;
         private String heading;
         private String sectionPath;
         private String chunkType;
@@ -1485,6 +1134,7 @@ public class MinerUService {
         public int getChunkId() { return chunkId; }
         public String getContent() { return content; }
         public int getPageNumber() { return pageNumber; }
+        public int getEndPageNumber() { return endPageNumber > 0 ? endPageNumber : pageNumber; }
         public String getHeading() { return heading; }
         public String getSectionPath() { return sectionPath; }
         public String getChunkType() { return chunkType; }

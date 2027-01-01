@@ -109,9 +109,13 @@ class DoctorIndexIT {
         assertThat(body(es, "reparse")).isEqualTo("补回");
         index.rollback(OLD, restored);
         assertThat(index.inspect(missing).chunks()).isZero();
-        String second = index.rebuild(file, docs, index.inspect(file), trace());
+        String repairId = trace();
+        assertThat(index.recoveryObservation(OLD, repairId)).isEqualTo("ORIGINAL_ACTIVE");
+        String second = index.rebuild(file, docs, index.inspect(file), repairId);
+        assertThat(index.recoveryObservation(OLD, repairId)).isEqualTo("CANDIDATE_AT_MARKER");
         put(es, doc("other", "2", 1, "切换后同 ID 更新，文档总数不变"));
         assertThatThrownBy(() -> index.rollback(OLD, second)).hasMessageContaining("新写入");
+        assertThat(index.recoveryObservation(OLD, repairId)).isEqualTo("VERSIONS_CHANGED");
         assertThat(index.inspect(file).switchable()).isTrue();
         assertThat(body(es, "other")).isEqualTo("切换后同 ID 更新，文档总数不变");
 

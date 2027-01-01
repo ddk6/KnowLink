@@ -16,10 +16,12 @@ import static com.yizhaoqi.smartpai.doctor.DoctorAgent.*;
 public class DoctorController {
     private final DoctorService service;
     private final DoctorJournal journal;
+    private final DoctorContent content;
 
-    public DoctorController(DoctorService service, DoctorJournal journal) {
+    public DoctorController(DoctorService service, DoctorJournal journal, DoctorContent content) {
         this.service = service;
         this.journal = journal;
+        this.content = content;
     }
 
     @PostMapping
@@ -40,9 +42,24 @@ public class DoctorController {
         return journal.get(id.toString());
     }
 
+    @PostMapping("/{id}/content-check")
+    public DoctorContent.Result inspect(@PathVariable UUID id, @Valid @RequestBody Incident input, Principal actor) {
+        return content.inspect(id, input, actor.getName());
+    }
+
     @PostMapping("/{id}/approve")
     public DoctorJournal.Job approve(@PathVariable UUID id, @Valid @RequestBody DoctorService.Approval input, Principal actor) {
         return service.approve(id.toString(), input, actor.getName());
+    }
+
+    @GetMapping("/{id}/plan")
+    public DoctorService.RepairPlan plan(@PathVariable UUID id) {
+        return service.plan(id.toString());
+    }
+
+    @GetMapping("/recovery")
+    public java.util.List<DoctorService.Recovery> recovery() {
+        return service.recovery();
     }
 
     @PostMapping("/{id}/reject")

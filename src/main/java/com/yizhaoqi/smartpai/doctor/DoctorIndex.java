@@ -138,9 +138,29 @@ public class DoctorIndex {
         }
     }
 
+    static String candidateName(String traceId) { return PREFIX + UUID.fromString(traceId); }
+
+    /** Advisory only. The live writer is never frozen here, so no observation authorizes a rollback. */
+    public String recoveryObservation(String previous, String traceId) throws IOException {
+        String candidate = candidateName(traceId);
+        var targets = es.indices().get(g -> g.index(LIVE)).result();
+        if (targets.size() != 1) return "ALIAS_AMBIGUOUS";
+        var entry = targets.entrySet().iterator().next();
+        if (!plain(entry.getValue())) return "ALIAS_CHANGED";
+        if (previous.equals(entry.getKey())) return blocked(entry.getValue()) ? "ORIGINAL_BLOCKED" : "ORIGINAL_ACTIVE";
+        if (!candidate.equals(entry.getKey())) return "UNEXPECTED_TARGET";
+        if (blocked(entry.getValue())) return "CANDIDATE_BLOCKED";
+        JsonData marker = entry.getValue().mappings().meta().get(MARKER);
+        if (marker == null || !previous.matches("[a-z0-9][a-z0-9._-]*")) return "BACKUP_UNVERIFIED";
+        var backup = es.indices().get(g -> g.index(previous)).result().get(previous);
+        if (backup == null || !backup.aliases().isEmpty() || !blocked(backup)) return "BACKUP_UNVERIFIED";
+        return marker.to(String.class).equals(previous + "|" + version(previous) + "|" + version(candidate))
+                ? "CANDIDATE_AT_MARKER" : "VERSIONS_CHANGED";
+    }
+
     public String rebuild(FileUpload file, List<EsDocument> docs, Snapshot expected, String traceId)
             throws IOException {
-        String candidate = PREFIX + UUID.fromString(traceId);
+        String candidate = candidateName(traceId);
         String expectedHash = validate(file, docs);
         String expectedPhysical = expected.physical();
         check(expected.switchable(), "不可切换或权限已变化");

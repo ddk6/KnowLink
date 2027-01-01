@@ -84,13 +84,22 @@ public class RerankClient {
      * @return 重排结果列表，按相关性分数降序排列
      */
     public List<RerankResult> rerank(String query, List<String> documents) {
+        return rerankDetailed(query, documents).results();
+    }
+
+    public enum RerankStatus { OK, DISABLED, NO_CANDIDATES, FAILED, INVALID_RESPONSE }
+
+    public record Outcome(RerankStatus status, List<RerankResult> results) {}
+
+    /** 显式返回降级原因，不能通过排序是否变化推断模型是否执行。 */
+    public Outcome rerankDetailed(String query, List<String> documents) {
         if (!properties.isEnabled()) {
             logger.debug("Rerank 已禁用，直接返回原始顺序");
-            return createOriginalOrderResults(documents);
+            return new Outcome(RerankStatus.DISABLED, createOriginalOrderResults(documents));
         }
 
         if (documents == null || documents.isEmpty()) {
-            return Collections.emptyList();
+            return new Outcome(RerankStatus.NO_CANDIDATES, Collections.emptyList());
         }
 
         // 限流检查
@@ -104,13 +113,13 @@ public class RerankClient {
         try {
             return doRerank(query, processedDocs);
         } catch (Exception e) {
-            logger.error("Rerank API 调用失败: {}", e.getMessage());
+            logger.error("Rerank API 调用失败: {}", e.getClass().getSimpleName());
             // 失败时返回原始顺序
-            return createOriginalOrderResults(documents);
+            return new Outcome(RerankStatus.FAILED, createOriginalOrderResults(documents));
         }
     }
 
-    private List<RerankResult> doRerank(String query, List<String> documents) {
+    private Outcome doRerank(String query, List<String> documents) {
         // DashScope rerank API 请求格式
         Map<String, Object> requestBody = new HashMap<>();
         requestBody.put("model", properties.getModel());
@@ -126,7 +135,6 @@ public class RerankClient {
 
         logger.debug("发送 Rerank 请求 - 模型: {}, 文档数: {}, 查询长度: {}",
                 properties.getModel(), documents.size(), query.length());
-        logger.debug("Rerank 请求体: {}", requestBody);
 
         String response;
         try {
@@ -142,21 +150,19 @@ public class RerankClient {
                     .timeout(Duration.ofMillis(properties.getTimeoutMs()))
                     .block();
         } catch (WebClientResponseException e) {
-            logger.error("Rerank API 返回错误 - 状态码: {}, 响应: {}",
-                    e.getStatusCode(), e.getResponseBodyAsString());
+            logger.error("Rerank API 返回错误 - 状态码: {}", e.getStatusCode());
             throw e;
         }
 
         if (response == null || response.isBlank()) {
             logger.warn("Rerank API 返回空响应");
-            return createOriginalOrderResults(documents);
+            return new Outcome(RerankStatus.INVALID_RESPONSE, createOriginalOrderResults(documents));
         }
 
-        logger.debug("Rerank 响应: {}", response);
         return parseRerankResponse(response, documents);
     }
 
-    private List<RerankResult> parseRerankResponse(String response, List<String> originalDocs) {
+    private Outcome parseRerankResponse(String response, List<String> originalDocs) {
         try {
             JsonNode root = objectMapper.readTree(response);
             // 正确的路径: output.results
@@ -169,8 +175,7 @@ public class RerankClient {
 
             if (results == null || !results.isArray()) {
                 logger.warn("Rerank 响应格式错误，output.results 字段不存在或不是数组");
-                logger.debug("Rerank 原始响应: {}", response);
-                return createOriginalOrderResults(originalDocs);
+                return new Outcome(RerankStatus.INVALID_RESPONSE, createOriginalOrderResults(originalDocs));
             }
 
             List<RerankResult> rerankResults = new ArrayList<>();
@@ -190,11 +195,11 @@ public class RerankClient {
             rerankResults.sort((a, b) -> Double.compare(b.score(), a.score()));
 
             logger.debug("Rerank 完成 - 有效结果数: {}", rerankResults.size());
-            return rerankResults;
+            return new Outcome(RerankStatus.OK, rerankResults);
 
         } catch (Exception e) {
-            logger.error("解析 Rerank 响应失败: {}", e.getMessage());
-            return createOriginalOrderResults(originalDocs);
+            logger.error("解析 Rerank 响应失败: {}", e.getClass().getSimpleName());
+            return new Outcome(RerankStatus.INVALID_RESPONSE, createOriginalOrderResults(originalDocs));
         }
     }
 

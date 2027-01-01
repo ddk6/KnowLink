@@ -120,7 +120,10 @@ public class DoctorEvidence {
     }
 
     private Fact parsed(FileUpload file, String expected) {
-        var rows = chunks(file);
+        return parsed(file, expected, chunks(file));
+    }
+
+    Fact parsed(FileUpload file, String expected, List<DocumentVector> rows) {
         String parse = results.findFirstByFileMd5OrderByIdDesc(file.getFileMd5())
                 .map(r -> r.getId() + "/" + ("SUCCESS".equals(r.getParseStatus()) ? "SUCCESS" : "OTHER"))
                 .orElse("NO_MINERU_RECORD");

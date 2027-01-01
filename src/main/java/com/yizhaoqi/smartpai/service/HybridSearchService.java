@@ -19,6 +19,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import co.elastic.clients.elasticsearch._types.query_dsl.Operator;
+import co.elastic.clients.elasticsearch._types.query_dsl.Query;
 
 import java.util.*;
 import java.util.stream.Collectors;
@@ -101,7 +102,7 @@ public class HybridSearchService {
             }
 
             // ========== Stage 1: RRF 融合 ==========
-            int recallK = topK * 30; // 扩大召回窗口
+            int recallK = recallWindow(topK); // 扩大召回窗口
 
             // 1.1 KNN 向量搜索获取排名
             Map<String, Integer> knnRankMap = executeKnnSearchForRanking(
@@ -131,7 +132,7 @@ public class HybridSearchService {
             List<String> candidateDocIds = fusedDocIds.subList(0, rerankTopN);
 
             // 获取候选文档内容
-            List<CandidateDoc> candidateDocs = getCandidateDocs(candidateDocIds);
+            List<CandidateDoc> candidateDocs = getCandidateDocs(candidateDocIds, visibility(userDbId, userEffectiveTags));
 
             if (candidateDocs.isEmpty()) {
                 logger.warn("候选文档为空，返回空列表");
@@ -181,15 +182,8 @@ public class HybridSearchService {
                                 .queryVector(queryVector)
                                 .k(recallK)
                                 .numCandidates(recallK)
+                                .filter(visibility(userDbId, userEffectiveTags))
                         );
-                        // 权限过滤
-                        s.query(q -> q.bool(b -> b
-                                .filter(f -> f.bool(bf -> bf
-                                        .should(s1 -> s1.term(t -> t.field("userId").value(userDbId)))
-                                        .should(s2 -> s2.term(t -> t.field("public").value(true)))
-                                        .should(buildOrgTagFilter(userEffectiveTags))
-                                ))
-                        ));
                         return s;
                     }, EsDocument.class);
 
@@ -221,18 +215,7 @@ public class HybridSearchService {
             SearchResponse<EsDocument> response = esClient.search(s -> {
                         s.index("knowledge_base");
                         s.size(recallK);
-                        s.query(q -> q.bool(b -> b
-                                .must(m -> m.match(ma -> ma
-                                        .field("textContent")
-                                        .query(query)
-                                        .operator(Operator.And)
-                                ))
-                                .filter(f -> f.bool(bf -> bf
-                                        .should(s1 -> s1.term(t -> t.field("userId").value(userDbId)))
-                                        .should(s2 -> s2.term(t -> t.field("public").value(true)))
-                                        .should(buildOrgTagFilter(userEffectiveTags))
-                                ))
-                        ));
+                        s.query(textQuery(query, visibility(userDbId, userEffectiveTags), true));
                         return s;
                     }, EsDocument.class);
 
@@ -261,7 +244,7 @@ public class HybridSearchService {
      * @param k           RRF k 参数 (通常 60)
      * @return 融合后的文档 ID 列表，按 RRF 分数降序
      */
-    private List<String> rrfFusion(
+    public static List<String> rrfFusion(
             Map<String, Integer> knnRankMap,
             Map<String, Integer> bm25RankMap,
             double knnWeight,
@@ -304,7 +287,7 @@ public class HybridSearchService {
     /**
      * 根据 docId 列表获取候选文档
      */
-    private List<CandidateDoc> getCandidateDocs(List<String> docIds) {
+    private List<CandidateDoc> getCandidateDocs(List<String> docIds, Query visibility) {
         if (docIds.isEmpty()) {
             return Collections.emptyList();
         }
@@ -313,7 +296,10 @@ public class HybridSearchService {
             SearchResponse<EsDocument> response = esClient.search(s -> {
                         s.index("knowledge_base");
                         s.size(docIds.size());
-                        s.query(q -> q.ids(id -> id.values(docIds)));
+                        // 召回后文档权限可能变化，按 ID 回取时仍需约束可见范围。
+                        s.query(q -> q.bool(b -> b
+                                .filter(f -> f.ids(id -> id.values(docIds)))
+                                .filter(visibility)));
                         return s;
                     }, EsDocument.class);
 
@@ -380,8 +366,29 @@ public class HybridSearchService {
         return results;
     }
 
+    public static int recallWindow(int topK) {
+        return topK * 30;
+    }
+
+    /** 正常检索和分阶段回放共用同一套可见性条件。 */
+    public static Query visibility(String userDbId, List<String> tags) {
+        return Query.of(q -> q.bool(b -> b
+                .should(s -> s.term(t -> t.field("userId").value(userDbId)))
+                .should(s -> s.term(t -> t.field("public").value(true)))
+                .should(buildOrgTagFilter(tags))));
+    }
+
+    public static Query textQuery(String text, Query visibility, boolean requireAll) {
+        return Query.of(q -> q.bool(b -> b
+                .must(m -> m.match(ma -> {
+                    ma.field("textContent").query(text);
+                    return requireAll ? ma.operator(Operator.And) : ma;
+                }))
+                .filter(visibility)));
+    }
+
     /** 构建组织标签过滤条件 */
-    private co.elastic.clients.elasticsearch._types.query_dsl.Query buildOrgTagFilter(List<String> userEffectiveTags) {
+    private static Query buildOrgTagFilter(List<String> userEffectiveTags) {
         if (userEffectiveTags.isEmpty()) {
             return co.elastic.clients.elasticsearch._types.query_dsl.Query.of(q -> q.matchNone(mn -> mn));
         } else if (userEffectiveTags.size() == 1) {
@@ -410,59 +417,7 @@ public class HybridSearchService {
 
             SearchResponse<EsDocument> response = esClient.search(s -> s
                     .index("knowledge_base")
-                    .query(q -> q
-                            .bool(b -> b
-                                    // 匹配内容相关性
-                                    .must(m -> m
-                                            .match(ma -> ma
-                                                    .field("textContent")
-                                                    .query(query)
-                                            )
-                                    )
-                                    // 权限过滤
-                                    .filter(f -> f
-                                            .bool(bf -> bf
-                                                    // 条件1: 用户可以访问自己的文档
-                                                    .should(s1 -> s1
-                                                            .term(t -> t
-                                                                    .field("userId")
-                                                                    .value(userDbId)
-                                                            )
-                                                    )
-                                                    // 条件2: 用户可以访问公开的文档
-                                                    .should(s2 -> s2
-                                                            .term(t -> t
-                                                                    .field("public")
-                                                                    .value(true)
-                                                            )
-                                                    )
-                                                    // 条件3: 用户可以访问其所属组织的文档（包含层级关系）
-                                                    .should(s3 -> {
-                                                        if (userEffectiveTags.isEmpty()) {
-                                                            return s3.matchNone(mn -> mn);
-                                                        } else if (userEffectiveTags.size() == 1) {
-                                                            // 单个标签使用 term 查询
-                                                            return s3.term(t -> t
-                                                                    .field("orgTag")
-                                                                    .value(userEffectiveTags.get(0))
-                                                            );
-                                                        } else {
-                                                            // 多个标签使用 bool should 组合多个 term 查询
-                                                            return s3.bool(innerBool -> {
-                                                                userEffectiveTags.forEach(tag ->
-                                                                        innerBool.should(sh -> sh.term(t -> t
-                                                                                .field("orgTag")
-                                                                                .value(tag)
-                                                                        ))
-                                                                );
-                                                                return innerBool;
-                                                            });
-                                                        }
-                                                    })
-                                            )
-                                    )
-                            )
-                    )
+                    .query(textQuery(query, visibility(userDbId, userEffectiveTags), false))
                     .minScore(0.3d)
                     .size(topK),
                     EsDocument.class
@@ -522,7 +477,7 @@ public class HybridSearchService {
 
             SearchResponse<EsDocument> response = esClient.search(s -> {
                         s.index("knowledge_base");
-                        int recallK = topK * 30;
+                        int recallK = recallWindow(topK);
                         s.knn(kn -> kn
                                 .field("vector")
                                 .queryVector(queryVector)

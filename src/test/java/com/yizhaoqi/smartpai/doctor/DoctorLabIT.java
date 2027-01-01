@@ -174,6 +174,9 @@ class DoctorLabIT {
     @Autowired FileUploadRepository files;
     @Autowired UserRepository users;
     @Autowired DoctorService doctor;
+    @Autowired DoctorContent content;
+    @Autowired com.yizhaoqi.smartpai.consumer.IngestLedger ledger;
+    @Autowired org.springframework.kafka.core.KafkaTemplate<String,Object> kafka;
     @Autowired DoctorJournal journal;
     @Autowired DocumentVectorRepository vectors;
     @Autowired RedisTemplate<String, Object> redis;
@@ -208,22 +211,98 @@ class DoctorLabIT {
         var input = new Incident(target.getId(), user.getId(), "travel limit", "600", "parental leave");
         var before = doctor.diagnose(input, Mode.SOP, user.getUsername());
         assertThat(before.report().decision().cause()).as(before.toString()).isEqualTo(Cause.NOT_REPRODUCED);
+        var source = content.inspect(UUID.fromString(before.traceId()), input, user.getUsername());
+        assertThat(source.finding()).isEqualTo(DoctorContent.Finding.PRESENT_IN_CHUNK);
+        var trace = ledger.read(before.report().evidence().get(Tool.TASK).reference());
+        assertThat(trace.fileId()).isEqualTo(target.getId());
+        assertThat(trace.attempts()).hasSize(1);
+        var first = trace.attempts().get(0);
+        assertThat(first.offset()).isNotNegative();
+        assertThat(first.partition()).isNotNegative();
+        assertThat(first.chunks()).hasSize(1);
+        var item = first.chunks().get(0);
+        assertThat(item.chunkId()).isEqualTo(source.chunkIds().get(0));
+        assertThat(es.exists(e -> e.index("knowledge_base").id(item.esId())).value()).isTrue();
         // 只移除本次创建的临时索引中这一份合成文件，保留 MySQL 的正确文本块。
         var removal = es.deleteByQuery(r -> r.index("kb-lab-v1").refresh(true)
                 .query(q -> q.term(t -> t.field("fileMd5").value(target.getFileMd5()))));
         assertThat(removal.deleted()).isEqualTo(1);
         var job = doctor.diagnose(input, Mode.SOP, user.getUsername());
         assertThat(job.report().decision().action()).as(job.toString()).isEqualTo(Action.REINDEX);
+        var plan = doctor.plan(job.traceId());
+        assertThat(plan.previousChunks()).isZero();
+        assertThat(plan.plannedChunks()).isOne();
         var done = doctor.approve(job.traceId(), new DoctorService.Approval(input, job.version(), Action.REINDEX), user.getUsername());
         assertThat(done.state()).as(done.toString()).isEqualTo("VERIFIED");
         var after = doctor.diagnose(input, Mode.SOP, user.getUsername());
         assertThat(after.report().decision().cause()).isEqualTo(Cause.NOT_REPRODUCED);
+        assertThat(after.report().evidence().get(Tool.INDEX).reference()).isEqualTo(plan.candidateIndex());
+        assertThat(doctor.recovery()).isEmpty();
+        if (Boolean.getBoolean("kbdoctor.verifyIngest")) {
+            // The broker assigns a new position to a second delivery of the same business identity.
+            var duplicate = new com.yizhaoqi.smartpai.model.FileProcessingTask(target.getFileMd5(), "",
+                    target.getFileName(), target.getUserId(), target.getOrgTag(), target.isPublic());
+            duplicate.setTraceId(trace.ingestTraceId());
+            clearInvocations(embedding);
+            var receipt = kafka.executeInTransaction(kt -> kt.send(first.topic(),first.partition(),null,duplicate))
+                    .get(15, java.util.concurrent.TimeUnit.SECONDS).getRecordMetadata();
+            long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+            while (ledger.read(trace.ingestTraceId()).attempts().size() < 2 && System.nanoTime() < deadline) Thread.sleep(120);
+            var attempts = ledger.read(trace.ingestTraceId()).attempts();
+            assertThat(attempts).hasSize(2);
+            var retried = attempts.get(1);
+            assertThat(retried.topic()).isEqualTo(receipt.topic());
+            assertThat(retried.partition()).isEqualTo(receipt.partition());
+            assertThat(retried.offset()).isEqualTo(receipt.offset()).isGreaterThan(first.offset());
+            assertThat(retried.outcome()).isEqualTo("DUPLICATE");
+            verifyNoInteractions(embedding);
+            assertThat(index.inspect(target).chunks()).isOne();
+            assertThat(vectors.countByFileMd5(target.getFileMd5())).isOne();
+            System.out.printf("INGEST_LAB %s p=%d offsets=%d,%d chunk=%d duplicate=%s source=%s%n",
+                    first.topic(),first.partition(),first.offset(),retried.offset(),item.chunkId(),retried.outcome(),source.finding());
+        }
         System.out.println("LAB " + before.report().decision().cause() + " -> " + job.report().decision().cause()
                 + " -> " + done.state() + " -> " + after.report().decision().cause() + " " + done.audit());
         try {
             if (EXPANDED) new DoctorRepairMatrixIT(this, user, control, LAB_STRATEGY).run();
             else batch(user);
+            if (Boolean.getBoolean("kbdoctor.verifyIngest")) verifyInterruptedEmbedding(user);
         } finally { listeners.stop(); }
+    }
+
+    private void verifyInterruptedEmbedding(User user) throws Exception {
+        String name = "checkpoint.txt", owner = user.getId().toString();
+        byte[] bytes = "Cabin allowance 1234".getBytes(StandardCharsets.UTF_8);
+        String hash = DigestUtils.md5Hex(bytes);
+        doThrow(new IllegalStateException("injected embedding outage"))
+                .doReturn(new EmbeddingClient.EmbeddingUsageResult(List.of(new float[]{1,2}), 12, "fixture"))
+                .when(embedding).embedWithUsage(anyList(),anyString(),any());
+        storage.uploadChunk(hash,0,bytes.length,name,new MockMultipartFile("file",name,"text/plain",bytes),
+                "DEFAULT",false,owner);
+        var result = upload.mergeFile(new UploadController.MergeRequest(hash,name),owner);
+        String trace = (String) ((Map<?,?>)result.getBody().get("data")).get("traceId");
+        long deadline = System.nanoTime()+Duration.ofSeconds(45).toNanos();
+        var attempts = ledger.read(trace).attempts();
+        while (System.nanoTime()<deadline && attempts.stream().noneMatch(a -> a.outcome().equals("COMPLETED"))) {
+            Thread.sleep(200);
+            attempts = ledger.read(trace).attempts();
+        }
+        assertThat(attempts).hasSize(2);
+        var failed = attempts.get(0);
+        var retry = attempts.get(1);
+        assertThat(failed.stage()).isEqualTo("EMBED");
+        assertThat(failed.outcome()).isEqualTo("FAILED");
+        assertThat(retry.outcome()).isEqualTo("COMPLETED");
+        assertThat(retry.reused()).isTrue();
+        assertThat(retry.offset()).isEqualTo(failed.offset());
+        assertThat(retry.partition()).isEqualTo(failed.partition());
+        assertThat(retry.topic()).isEqualTo(failed.topic());
+        assertThat(retry.chunks().get(0).esId()).isEqualTo(failed.chunks().get(0).esId());
+        assertThat(vectors.countByFileMd5(hash)).isOne();
+        es.indices().refresh(r -> r.index("knowledge_base"));
+        assertThat(index.inspect(files.findById(ledger.read(trace).fileId()).orElseThrow()).chunks()).isOne();
+        System.out.printf("RETRY_LAB %s p=%d offset=%d %s -> %s reused=%s SQL=1 ES=1%n",
+                retry.topic(), retry.partition(), retry.offset(), failed.stage(), retry.outcome(), retry.reused());
     }
 
     record Scenario(String name, Action action, String expected) {}

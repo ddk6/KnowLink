@@ -20,6 +20,7 @@ import static org.springframework.http.HttpStatus.*;
 @Repository
 @ConditionalOnProperty(name = "kbdoctor.enabled", havingValue = "true")
 public class DoctorJournal {
+    static final long APPROVAL_MS = 900_000L;
     private final JdbcTemplate db;
     private final ObjectMapper json;
 
@@ -103,7 +104,7 @@ public class DoctorJournal {
             int changed = db.update("""
                     UPDATE kbdoctor_job SET active_lock=1, action_key=?, state='RUNNING'
                     WHERE trace_id=? AND state='PROPOSED' AND created_ms>=?
-                    """, key, id, now() - 900_000);
+                    """, key, id, now() - APPROVAL_MS);
             if (changed != 1) throw new ResponseStatusException(CONFLICT, "审批已消费或已过期");
             event(id, actor, "APPROVED", "执行已确认的动作，独占知识库切换");
         } catch (DuplicateKeyException e) {
@@ -138,7 +139,14 @@ public class DoctorJournal {
         event(id, actor, "REJECTED", "审批拒绝");
     }
 
-    private void event(String id, String actor, String name, String detail) {
+    // active_lock=1 为全库唯一占用位。只读检查，不凭运行时长自动清锁。
+    public List<Job> activeRepairs() {
+        return db.queryForList("SELECT trace_id FROM kbdoctor_job WHERE active_lock=1 AND state IN ('RUNNING','REVIEW')",
+                String.class).stream().map(this::get)
+                .filter(j -> List.of("RUNNING","REVIEW").contains(j.state())).toList();
+    }
+
+    void event(String id, String actor, String name, String detail) {
         db.update("INSERT INTO kbdoctor_audit(trace_id,at_ms,actor,event_name,detail) VALUES(?,?,?,?,?)",
                 id, now(), actor, name, detail);
     }

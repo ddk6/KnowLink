@@ -100,6 +100,65 @@ class DoctorFlowTest {
                 new EmbeddingClient.EmbeddingUsageResult(List.of(new float[]{1,2}), 10, "mock-v1"));
     }
 
+    @Test void checkAnchorsAgainstAnActualSourceAndBoundParseArtifact() throws Exception {
+        byte[] source = BODY.getBytes(StandardCharsets.UTF_8);
+        file.setFileMd5(DigestUtils.md5Hex(source));
+        file.setParseMethod("MINERU");
+        files.save(file);
+        db.update("INSERT INTO mineru_parse_result(file_md5,full_md,parse_status) VALUES (?,?,?)",
+                file.getFileMd5(), BODY, "SUCCESS");
+        saveChunk();
+        var job = diagnoseV2(DoctorV2.Strategy.ADAPTIVE, DoctorV2.Profile.AMPLE);
+        String path = PATH + "/" + job.traceId() + "/content-check";
+        mvc.perform(post(path).with(user(actor).roles("USER")).contentType("application/json")
+                .content(json.writeValueAsBytes(input))).andExpect(status().isForbidden());
+        request(path,new Incident(file.getId(),input.viewerId(),"different","600","control"),409);
+        verifyNoInteractions(storage);
+        when(storage.getMergedFileStream(file.getFileMd5())).thenReturn(new GetObjectResponse(
+                new okhttp3.Headers.Builder().build(), "uploads", "us-east-1", "merged/key",
+                new ByteArrayInputStream(source)));
+        var response = mvc.perform(post(path).with(user(actor).roles("ADMIN")).contentType("application/json")
+                .content(json.writeValueAsBytes(input))).andExpect(status().isOk()).andReturn().getResponse();
+        var check = json.readValue(response.getContentAsByteArray(), DoctorContent.Result.class);
+        assertThat(check.finding()).isEqualTo(DoctorContent.Finding.PRESENT_IN_CHUNK);
+        assertThat(check.markdownMatch()).isTrue();
+        assertThat(check.chunkIds()).containsExactly(1);
+        assertThat(journal.get(job.traceId()).audit()).extracting(DoctorJournal.Event::event).contains("CONTENT_CHECK");
+        when(replay.access(any(), anyLong())).thenReturn(new DoctorReplay.Access(false, false, "revoked"));
+        request(path,input,403);
+        verify(storage,times(1)).getMergedFileStream(anyString());
+        verifyNoInteractions(embeddings);
+    }
+
+    @Test void previewAndInspectUnfinishedSwitchWithoutChangingStateOrReleasingLock() throws Exception {
+        saveChunk();
+        var job = diagnoseV2(DoctorV2.Strategy.ADAPTIVE, DoctorV2.Profile.AMPLE);
+        String path = PATH + "/" + job.traceId() + "/plan";
+        mvc.perform(get(path).with(user("viewer").roles("USER"))).andExpect(status().isForbidden());
+        var response = mvc.perform(get(path).with(user(actor).roles("ADMIN")))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        var plan = json.readValue(response.getContentAsByteArray(), DoctorService.RepairPlan.class);
+        assertThat(plan.plannedChunks()).isOne();
+        assertThat(plan.currentIndex()).isEqualTo("kb-v1");
+        assertThat(plan.candidateIndex()).isEqualTo("kbdoctor-" + job.traceId());
+        assertThat(plan.version()).isEqualTo(job.version());
+        journal.claim(job.traceId(), actor, "example-" + job.traceId());
+        try {
+            when(index.recoveryObservation(plan.currentIndex(), job.traceId())).thenReturn("CANDIDATE_AT_MARKER");
+            var observation = mvc.perform(get(PATH + "/recovery").with(user(actor).roles("ADMIN")))
+                    .andExpect(status().isOk()).andReturn().getResponse();
+            var recovery = json.readValue(observation.getContentAsByteArray(), DoctorService.Recovery[].class);
+            assertThat(recovery).hasSize(1);
+            assertThat(recovery[0].switchRecorded()).isFalse();
+            assertThat(recovery[0].observation()).isEqualTo("CANDIDATE_AT_MARKER");
+            assertThat(journal.get(job.traceId()).state()).isEqualTo("RUNNING");
+            mvc.perform(get(path).with(user(actor).roles("ADMIN"))).andExpect(status().isConflict());
+            verify(index,never()).rollback(anyString(),anyString());
+        } finally {
+            journal.finish(job.traceId(),actor,"FAILED","end test");
+        }
+    }
+
     private void saveChunk() {
         var row = new DocumentVector();
         row.setChunkId(1);

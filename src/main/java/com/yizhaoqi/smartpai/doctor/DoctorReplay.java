@@ -55,14 +55,14 @@ public class DoctorReplay {
     /** allowed 以数据库为准。cacheStale 只表示缓存改变了该文件的可见性。 */
     public record Access(boolean allowed, boolean cacheStale, String version) {}
     public record Replay(boolean hit, boolean oldHit, boolean controlPresent, String controlDigest) {}
-    private record Scope(Access access, Set<String> safeTags) {}
+    record Scope(Access access, Set<String> safeTags) {}
     private record Key(String owner, String md5) {}
 
     public Access access(FileUpload file, long viewerId) {
         return scope(file, viewerId).access();
     }
 
-    private Scope scope(FileUpload file, long viewerId) {
+    Scope scope(FileUpload file, long viewerId) {
         User viewer = users.findById(viewerId).orElseThrow(() -> new IllegalArgumentException("查询用户不存在"));
         String username = viewer.getUsername();
         String direct = viewer.getOrgTags();
@@ -115,7 +115,7 @@ public class DoctorReplay {
         return result;
     }
 
-    private static boolean allowed(FileUpload file, long viewerId, Set<String> effective) {
+    static boolean allowed(FileUpload file, long viewerId, Set<String> effective) {
         return file.isPublic() || Long.toString(viewerId).equals(file.getUserId())
                 || file.getOrgTag() != null && effective.contains(file.getOrgTag());
     }
